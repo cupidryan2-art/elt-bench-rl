@@ -40,8 +40,13 @@ Tools:
 - submit: finish the task.
 
 Rules:
-- Your result is checked by querying the warehouse after you submit: row counts \
-of the raw tables and the contents of every data model. Nothing else is graded.
+- Your result is checked after you submit: the contents of the raw tables and of \
+every data model. Your pipeline is also re-run from scratch: run_sync with \
+/workspace/{el_config_path}, then `dbt run` in your dbt project, which must live \
+under /workspace/elt/ (only the EL config and the dbt project are kept). It may \
+also be re-run on a different version of the source data with the same schema, \
+so do not hardcode values. Only tables built by your dbt models count.
+- Raw tables can only be written by run_sync.
 - Follow the column descriptions exactly (rounding, NULL handling, boolean values).
 - Do not load a source more than once into the same table unless you overwrite it.
 - Tool outputs are truncated; prefer targeted commands.

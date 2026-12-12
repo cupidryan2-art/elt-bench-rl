@@ -40,15 +40,9 @@ async def build(name: str) -> None:
     task = load_toy_task(name)
     r = await ELTRollout.start(task)
     try:
-
-        async def no_grade(_messages):
-            return 0.0, {}
-
-        result = await run_scripted(
-            r.message_env(reward_fn=no_grade), policy_messages(task, "gold")
-        )
+        result = await run_scripted(r.message_env(), policy_messages(task, "gold"))
         assert r.tools.stats.submitted, f"{name}: gold policy did not submit"
-        await r.freeze()
+        await r.freeze()  # snapshot of the sandbox-side models database
         models = {}
         for m in task.model_names:
             table = r.adapter.fetch_table(r.namespace, r.namespace.models_schema, m)

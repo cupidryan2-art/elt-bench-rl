@@ -5,11 +5,16 @@ sql_query run on the host but are confined to the rollout's namespace (the EL
 backend writes only the raw schema; sql_query is statically checked and runs on a
 read-only connection without filesystem access). Every output is truncated to
 ``max_output_chars``.
+
+Hooks: ``refresh_state`` runs before each sql_query (pull the sandbox-side
+warehouse snapshot); ``on_submit`` runs when the agent submits (freeze the
+sandbox at once, so nothing can change after submit).
 """
 
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Annotated, Any
 
@@ -69,7 +74,11 @@ class ELTTools:
         backend: ExtractLoadBackend,
         task: TaskBundle,
         config: ToolConfig | None = None,
+        refresh_state: Callable[[], Awaitable[None]] | None = None,
+        on_submit: Callable[[], Awaitable[None]] | None = None,
     ):
+        self._refresh_state = refresh_state
+        self._on_submit = on_submit
         self._sandbox = sandbox
         self._adapter = adapter
         self._namespace = namespace
@@ -153,6 +162,11 @@ class ELTTools:
     ) -> ToolResult:
         """Run one read-only SQL query against your warehouse. Results are row-limited."""
         self.stats.bump("sql_query")
+        if self._refresh_state is not None:
+            try:
+                await self._refresh_state()
+            except Exception as e:
+                return self._result(f"query failed: cannot read your warehouse: {e}")
         try:
             res = await asyncio.to_thread(
                 self._adapter.run_readonly_sql,
@@ -172,6 +186,8 @@ class ELTTools:
         """Finish the task. Call this once the raw tables and all data models are built."""
         self.stats.bump("submit")
         self.stats.submitted = True
+        if self._on_submit is not None:
+            await self._on_submit()
         return simple_tool_result("submitted", should_stop=True)
 
     def all(self) -> list[Tool]:

@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 
 from elt_rl.env import ELTEnvConfig, ELTEnvGroupBuilder, ELTRollout
 from elt_rl.grader import load_ground_truth
 from elt_rl.sandbox import list_sandbox_containers
-from elt_rl.scripted import policy_messages, run_scripted, wrong_model_name
+from elt_rl.scripted import policy_messages, run_scripted, run_scripted_rollout, wrong_model_name
 from elt_rl.tasks import load_toy_task, toy_task_names
 
 pytestmark = pytest.mark.integration
@@ -25,7 +26,7 @@ async def run_policy(task_name: str, policy: str, config: ELTEnvConfig):
     task = load_toy_task(task_name)
     r = await ELTRollout.start(task, config)
     try:
-        res = await run_scripted(r.message_env(), policy_messages(task, policy))
+        res = await run_scripted_rollout(r, policy_messages(task, policy))
     finally:
         await r.cleanup()
     assert r.sandbox.sandbox_id not in await list_sandbox_containers()
@@ -97,18 +98,24 @@ async def test_concurrent_group_is_isolated(config):
         assert len({r.namespace.database for r in rollouts}) == 4
         assert len({r.sandbox.sandbox_id for r in rollouts}) == 4
         # One rollout writes a marker into its own warehouse; nobody else may see it.
+        # (Phase 2: the raw zone is read-only, so the marker goes to the models db.)
         await rollouts[0].sandbox.run_command(
-            "duckdb /warehouse/warehouse.duckdb -c 'create table raw.marker as select 1 as x'"
+            "duckdb /warehouse/warehouse.duckdb -c 'create table analytics.marker as select 1 as x'"
         )
         results = await asyncio.gather(
             *[run_scripted(env.message_env, policy_messages(task, "gold")) for env in envs]
         )
-        assert [res.reward for res in results] == [1.0] * 4
+        # Phase 2: env-level rewards are 0; the group-level hook grades everything.
+        assert [res.reward for res in results] == [0.0] * 4
+        trajectories = [SimpleNamespace(stop_reason="tool_stopped") for _ in envs]
+        graded = await builder.compute_group_rewards(trajectories, envs)
+        assert [reward for reward, _ in graded] == [1.0] * 4
+        assert all(m["health/zero_variance_group"] == 1.0 for _, m in graded)
         expected = load_ground_truth(task).expected_row_counts
         for i, r in enumerate(rollouts):
             for table, n in expected.items():
                 assert r.adapter.row_count(r.namespace, "raw", table) == n  # not 4x
-            has_marker = r.adapter.row_count(r.namespace, "raw", "marker") is not None
+            has_marker = r.adapter.row_count(r.namespace, "analytics", "marker") is not None
             assert has_marker == (i == 0)
     finally:
         await builder.cleanup()
