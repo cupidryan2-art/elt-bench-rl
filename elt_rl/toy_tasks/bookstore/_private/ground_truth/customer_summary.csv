@@ -1,0 +1,7 @@
+customer_id,name,is_member,num_orders,total_spent,last_order_date
+101,Ana Ruiz,true,5,295.55,2024-03-21
+102,Ben Okafor,false,6,450.31,2024-03-21
+103,Chen Wei,true,4,115.63,2024-03-04
+104,Dana Novak,false,8,314.74,2024-03-18
+105,Eli Cohen,true,3,63.56,2024-03-15
+106,Fay Moreau,false,0,0.0,

@@ -1,0 +1,6 @@
+agent_id,name,team,tickets_assigned,tickets_closed,close_rate,avg_resolution_hours
+1,Iris Park,Billing,4,2,0.5,20.3
+2,Jon Silva,Billing,2,2,1.0,40.39
+3,Kai Mensah,Technical,4,4,1.0,59.49
+4,Lea Brandt,Technical,5,3,0.6,48.32
+5,Mo Haddad,Technical,2,0,0.0,

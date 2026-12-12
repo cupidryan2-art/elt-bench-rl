@@ -1,0 +1,5 @@
+station_id,name,region,elevation_m,num_readings,avg_temp_c,max_temp_c,rainy_days,missing_temp_readings
+ST01,Harbor Point,Coast,4,8,14.48,17.7,3,3
+ST02,Pine Ridge,Mountain,1460,8,3.1,6.7,4,0
+ST03,Dry Flats,Desert,,8,27.925,31.0,0,0
+ST04,Lake View,Valley,312,8,9.2,14.6,5,2

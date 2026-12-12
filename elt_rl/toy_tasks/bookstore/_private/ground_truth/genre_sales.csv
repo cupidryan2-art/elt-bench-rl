@@ -1,0 +1,5 @@
+genre,num_orders,total_quantity,total_revenue,avg_revenue_per_order,has_bulk_order
+Fiction,7,10,97.45,13.9214,false
+History,6,14,343.0,57.1667,true
+Science,4,18,484.93,121.2325,true
+Science Fiction,9,23,314.41,34.9344,true
