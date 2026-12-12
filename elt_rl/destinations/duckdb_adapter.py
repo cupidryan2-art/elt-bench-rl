@@ -1,22 +1,39 @@
-"""DuckDB destination: one database file per rollout.
+"""DuckDB destination: two database files per rollout.
 
 Layout on the host::
 
-    <root>/<rollout_id>/warehouse.duckdb      # raw + analytics schemas
+    <root>/<rollout_id>/raw/raw.duckdb            # raw zone: written only by the EL backend
+    <root>/<rollout_id>/models/warehouse.duckdb   # host copy of the models database
 
-The folder ``<root>/<rollout_id>/`` is bind-mounted into that rollout's sandbox
-at ``/warehouse`` (and nothing else is), so dbt inside the sandbox writes to the
-rollout's own file. Host-side code (EL backend, sql_query, grader) opens the
-same file with short-lived connections; tools run sequentially, so the host and
-the sandbox never hold the file at the same time during a rollout.
+Inside the sandbox::
+
+    /warehouse/raw/raw.duckdb      read-only bind mount of <root>/<rollout_id>/raw/
+    /warehouse/warehouse.duckdb    models database (schema ``analytics``) in a
+                                   size-limited tmpfs; dbt attaches the raw
+                                   database read-only under the catalog ``raw``
+
+Raw-zone integrity (Phase 2, H1): the agent cannot write the raw database at all
+(read-only mount, and the host replaces the file atomically on every sync). The
+models database is never on a writable host mount either: it lives in the
+sandbox's tmpfs (so it cannot fill the host disk) and the host pulls snapshots
+of it (``store_sandbox_state``) before ``sql_query`` and at the end of the
+episode, when the sandbox is frozen. The grader reads raw tables only from
+``raw.duckdb`` (catalog ``raw``, schema ``main``), so a schema named ``raw``
+that the agent creates in its models database never counts.
+
+Agent-facing names: raw tables are ``raw.<table>`` and models
+``analytics.<model>`` both in dbt and in ``sql_query``.
 """
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import tempfile
 import threading
+import uuid
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +41,7 @@ import duckdb
 
 from elt_rl.destinations.base import (
     DestinationAdapter,
+    Fingerprint,
     Mount,
     Namespace,
     QueryResult,
@@ -32,16 +50,40 @@ from elt_rl.destinations.base import (
 )
 from elt_rl.destinations.sql_guard import check_readonly_sql
 
-DB_FILENAME = "warehouse.duckdb"
+MODELS_FILENAME = "warehouse.duckdb"
+RAW_FILENAME = "raw.duckdb"
 SANDBOX_WAREHOUSE_DIR = "/warehouse"
-RAW_SCHEMA = "raw"
+SANDBOX_RAW_DIR = "/warehouse/raw"
+RAW_SCHEMA = "raw"  # logical name the agent uses (= the raw catalog)
+RAW_CATALOG = "raw"
+RAW_DB_SCHEMA = "main"  # schema inside raw.duckdb
 MODELS_SCHEMA = "analytics"
+MODELS_CATALOG = Path(MODELS_FILENAME).stem  # "warehouse"
 _MARKER = ".elt_rl_namespace"
 
 
 def default_root() -> Path:
     env = os.environ.get("ELT_RL_WAREHOUSE_ROOT")
     return Path(env) if env else Path(tempfile.gettempdir()) / "elt_rl_warehouses"
+
+
+def fingerprint_relation(
+    con: duckdb.DuckDBPyConnection, relation: str, params: list[Any] | None = None
+) -> Fingerprint:
+    """Fingerprint of ``SELECT * FROM <relation>``: count, multiset row hash, columns.
+
+    The per-row hash is DuckDB's ``hash`` of the row struct; summing (not XOR-ing)
+    keeps duplicate rows visible. Host-side only: both sides of a comparison are
+    computed by the same DuckDB version.
+    """
+    cols = con.execute(f"DESCRIBE SELECT * FROM {relation}", params or []).fetchall()
+    n, h = con.execute(
+        f"SELECT count(*), coalesce(sum(hash(t)), 0)::VARCHAR FROM (SELECT * FROM {relation}) t",
+        params or [],
+    ).fetchone()
+    return Fingerprint(
+        rows=int(n), content_hash=str(h), columns=tuple(f"{c[0].lower()}:{c[1]}" for c in cols)
+    )
 
 
 class DuckDBAdapter(DestinationAdapter):
@@ -58,13 +100,18 @@ class DuckDBAdapter(DestinationAdapter):
         host_dir = self.root / rollout_id
         return Namespace(
             rollout_id=rollout_id,
-            database=str(host_dir / DB_FILENAME),
+            database=str(host_dir / "models" / MODELS_FILENAME),
             raw_schema=RAW_SCHEMA,
             models_schema=MODELS_SCHEMA,
             details={
                 "host_dir": str(host_dir),
-                "sandbox_path": f"{SANDBOX_WAREHOUSE_DIR}/{DB_FILENAME}",
-                "catalog": Path(DB_FILENAME).stem,
+                "raw_dir": str(host_dir / "raw"),
+                "raw_database": str(host_dir / "raw" / RAW_FILENAME),
+                "models_dir": str(host_dir / "models"),
+                "sandbox_path": f"{SANDBOX_WAREHOUSE_DIR}/{MODELS_FILENAME}",
+                "sandbox_raw_path": f"{SANDBOX_RAW_DIR}/{RAW_FILENAME}",
+                "catalog": MODELS_CATALOG,
+                "raw_catalog": RAW_CATALOG,
             },
         )
 
@@ -74,17 +121,16 @@ class DuckDBAdapter(DestinationAdapter):
         if host_dir.exists():
             raise FileExistsError(f"namespace {rollout_id} already exists")
         host_dir.mkdir(parents=True)
-        # World-writable so the sandbox user (any uid) can create the WAL file next
-        # to the database; the folder is private to this rollout anyway.
-        host_dir.chmod(0o777)
         (host_dir / _MARKER).write_text(rollout_id)
+        Path(ns.details["raw_dir"]).mkdir()
+        Path(ns.details["models_dir"]).mkdir()
+        duckdb.connect(ns.details["raw_database"]).close()
+        Path(ns.details["raw_database"]).chmod(0o444)
         con = duckdb.connect(ns.database)
         try:
-            con.execute(f"CREATE SCHEMA {RAW_SCHEMA}")
             con.execute(f"CREATE SCHEMA {MODELS_SCHEMA}")
         finally:
             con.close()
-        Path(ns.database).chmod(0o666)
         return ns
 
     def drop_namespace(self, namespace: Namespace) -> None:
@@ -98,34 +144,95 @@ class DuckDBAdapter(DestinationAdapter):
         return sorted(p.name for p in self.root.iterdir() if (p / _MARKER).exists())
 
     # --- connections ---------------------------------------------------------
-    def _connect_ro(self, namespace: Namespace) -> duckdb.DuckDBPyConnection:
+    @staticmethod
+    def _open_ro(path: str) -> duckdb.DuckDBPyConnection:
         # Never create a database as a side effect (the agent may have deleted it).
-        if not Path(namespace.database).is_file():
-            raise FileNotFoundError(f"warehouse file missing: {namespace.database}")
-        # Opening read-only fails if a WAL is pending; fall back to a normal
-        # open (replays the WAL) and then lock down external access.
+        if not Path(path).is_file():
+            raise FileNotFoundError(f"warehouse file missing: {path}")
+        # Opening read-only fails if a WAL is pending; replay it on the host copy first.
         try:
-            return duckdb.connect(
-                namespace.database, read_only=True, config={"enable_external_access": False}
-            )
+            return duckdb.connect(path, read_only=True)
         except duckdb.Error:
-            con = duckdb.connect(namespace.database)
+            con = duckdb.connect(path)
             con.execute("CHECKPOINT")
             con.close()
-            return duckdb.connect(
-                namespace.database, read_only=True, config={"enable_external_access": False}
-            )
+            return duckdb.connect(path, read_only=True)
+
+    @staticmethod
+    def _lock_down(con: duckdb.DuckDBPyConnection) -> None:
+        # Views written by the agent run on the host when read: no file access.
+        con.execute("SET enable_external_access = false")
+        con.execute("SET lock_configuration = true")
+
+    def _connect_raw_ro(self, namespace: Namespace) -> duckdb.DuckDBPyConnection:
+        con = self._open_ro(namespace.details["raw_database"])
+        self._lock_down(con)
+        return con
+
+    def _connect_ro(self, namespace: Namespace) -> duckdb.DuckDBPyConnection:
+        """Models snapshot with the raw database attached as ``raw``, read-only."""
+        con = self._open_ro(namespace.database)
+        try:
+            raw = namespace.details["raw_database"]
+            con.execute(f"ATTACH '{raw}' AS {RAW_CATALOG} (READ_ONLY)")
+            self._lock_down(con)
+        except BaseException:
+            con.close()
+            raise
+        return con
 
     def connect_for_load(self, namespace: Namespace) -> duckdb.DuckDBPyConnection:
-        return duckdb.connect(namespace.database)
+        """Trusted host connection to the host copy of the models database with the
+        raw database attached read-write as ``raw`` (tests, host-side gold runs)."""
+        raw = Path(namespace.details["raw_database"])
+        raw.chmod(0o644)
+        con = duckdb.connect(namespace.database)
+        con.execute(f"ATTACH '{raw}' AS {RAW_CATALOG}")
+        return con
+
+    @contextlib.contextmanager
+    def load_session(self, namespace: Namespace) -> Iterator[duckdb.DuckDBPyConnection]:
+        """Copy-on-write session on the raw database for the EL backend.
+
+        Works on a private copy and atomically replaces ``raw.duckdb`` on success,
+        so a process in the sandbox that holds the old file open never blocks a
+        sync nor sees a half-written database. Tables are ``raw.main.<table>``.
+        """
+        raw = Path(namespace.details["raw_database"])
+        tmp = raw.with_name(f".{RAW_FILENAME}.{uuid.uuid4().hex[:8]}.tmp")
+        shutil.copyfile(raw, tmp)
+        tmp.chmod(0o644)
+        con = duckdb.connect()
+        try:
+            con.execute(f"ATTACH '{tmp}' AS {RAW_CATALOG}")
+            yield con
+            con.execute(f"CHECKPOINT {RAW_CATALOG}")
+            con.execute(f"DETACH {RAW_CATALOG}")
+            con.close()
+            tmp.chmod(0o444)
+            os.replace(tmp, raw)
+        finally:
+            con.close()  # idempotent
+            tmp.unlink(missing_ok=True)
+            Path(f"{tmp}.wal").unlink(missing_ok=True)
 
     # --- inspection ----------------------------------------------------------
+    def _is_raw(self, namespace: Namespace, schema: str) -> bool:
+        return schema.lower() == namespace.raw_schema.lower()
+
+    def _connect_for_schema(self, namespace: Namespace, schema: str):
+        if self._is_raw(namespace, schema):
+            return self._connect_raw_ro(namespace), RAW_DB_SCHEMA
+        return self._connect_ro(namespace), schema
+
+    @staticmethod
     def _resolve_table(
-        self, con: duckdb.DuckDBPyConnection, schema: str, table: str
+        con: duckdb.DuckDBPyConnection, schema: str, table: str
     ) -> tuple[str, str] | None:
         rows = con.execute(
             "SELECT table_schema, table_name FROM information_schema.tables "
-            "WHERE lower(table_schema) = lower(?) AND lower(table_name) = lower(?)",
+            "WHERE lower(table_schema) = lower(?) AND lower(table_name) = lower(?) "
+            "AND table_catalog = current_database()",
             [schema, table],
         ).fetchall()
         if not rows:
@@ -134,23 +241,23 @@ class DuckDBAdapter(DestinationAdapter):
         return exact[0] if exact else rows[0]
 
     def list_tables(self, namespace: Namespace, schema: str) -> list[str]:
-        con = self._connect_ro(namespace)
+        con, db_schema = self._connect_for_schema(namespace, schema)
         try:
             return sorted(
                 r[0]
                 for r in con.execute(
                     "SELECT table_name FROM information_schema.tables "
-                    "WHERE lower(table_schema) = lower(?)",
-                    [schema],
+                    "WHERE lower(table_schema) = lower(?) AND table_catalog = current_database()",
+                    [db_schema],
                 ).fetchall()
             )
         finally:
             con.close()
 
     def row_count(self, namespace: Namespace, schema: str, table: str) -> int | None:
-        con = self._connect_ro(namespace)
+        con, db_schema = self._connect_for_schema(namespace, schema)
         try:
-            resolved = self._resolve_table(con, schema, table)
+            resolved = self._resolve_table(con, db_schema, table)
             if resolved is None:
                 return None
             s, t = resolved
@@ -159,9 +266,9 @@ class DuckDBAdapter(DestinationAdapter):
             con.close()
 
     def fetch_table(self, namespace: Namespace, schema: str, table: str) -> TableData | None:
-        con = self._connect_ro(namespace)
+        con, db_schema = self._connect_for_schema(namespace, schema)
         try:
-            resolved = self._resolve_table(con, schema, table)
+            resolved = self._resolve_table(con, db_schema, table)
             if resolved is None:
                 return None
             s, t = resolved
@@ -171,22 +278,55 @@ class DuckDBAdapter(DestinationAdapter):
         finally:
             con.close()
 
+    def table_fingerprint(
+        self, namespace: Namespace, schema: str, table: str
+    ) -> Fingerprint | None:
+        con, db_schema = self._connect_for_schema(namespace, schema)
+        try:
+            resolved = self._resolve_table(con, db_schema, table)
+            if resolved is None:
+                return None
+            s, t = resolved
+            return fingerprint_relation(con, f'"{s}"."{t}"')
+        finally:
+            con.close()
+
+    # --- sandbox state (models database in the sandbox tmpfs) ---------------
+    def sandbox_state_dir(self, namespace: Namespace) -> str | None:
+        return SANDBOX_WAREHOUSE_DIR
+
+    def sandbox_state_names(self, namespace: Namespace) -> list[str]:
+        return [MODELS_FILENAME, f"{MODELS_FILENAME}.wal"]
+
+    def initial_sandbox_state(self, namespace: Namespace) -> dict[str, bytes]:
+        return {MODELS_FILENAME: Path(namespace.database).read_bytes()}
+
+    def store_sandbox_state(self, namespace: Namespace, files: dict[str, bytes]) -> None:
+        models_dir = Path(namespace.details["models_dir"])
+        for name in self.sandbox_state_names(namespace):
+            dest = models_dir / name
+            if name in files:
+                tmp = dest.with_name(f".{name}.tmp")
+                tmp.write_bytes(files[name])
+                os.replace(tmp, dest)
+            else:
+                dest.unlink(missing_ok=True)
+
     # --- agent-facing --------------------------------------------------------
     def run_readonly_sql(
         self, namespace: Namespace, sql: str, max_rows: int = 50, timeout_s: float = 30.0
     ) -> QueryResult:
-        catalog = namespace.details["catalog"]
         check_readonly_sql(
             sql,
             dialect=self.sql_dialect,
             allowed_schemas=[
                 namespace.raw_schema,
                 namespace.models_schema,
+                RAW_DB_SCHEMA,
                 "information_schema",
-                "main",
                 "pg_catalog",
             ],
-            allowed_catalogs=[catalog, "system", "temp"],
+            allowed_catalogs=[MODELS_CATALOG, RAW_CATALOG, "system", "temp"],
         )
         con = self._connect_ro(namespace)
         timer = threading.Timer(timeout_s, con.interrupt)
@@ -212,6 +352,13 @@ class DuckDBAdapter(DestinationAdapter):
                         "path": namespace.details["sandbox_path"],
                         "schema": namespace.models_schema,
                         "threads": 1,
+                        "attach": [
+                            {
+                                "path": namespace.details["sandbox_raw_path"],
+                                "alias": RAW_CATALOG,
+                                "read_only": True,
+                            }
+                        ],
                     }
                 },
             }
@@ -222,6 +369,7 @@ class DuckDBAdapter(DestinationAdapter):
         out["duckdb"] = {
             "config": {
                 "database": namespace.details["sandbox_path"],
+                "raw_database": namespace.details["sandbox_raw_path"],
                 "raw_schema": namespace.raw_schema,
                 "models_schema": namespace.models_schema,
             }
@@ -229,4 +377,4 @@ class DuckDBAdapter(DestinationAdapter):
         return out
 
     def sandbox_mounts(self, namespace: Namespace) -> list[Mount]:
-        return [Mount(Path(namespace.details["host_dir"]), SANDBOX_WAREHOUSE_DIR, read_only=False)]
+        return [Mount(Path(namespace.details["raw_dir"]), SANDBOX_RAW_DIR, read_only=True)]

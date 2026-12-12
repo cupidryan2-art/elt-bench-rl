@@ -14,5 +14,6 @@ flat_files:
 duckdb:
   config:
     database: /warehouse/warehouse.duckdb
+    raw_database: /warehouse/raw/raw.duckdb
     raw_schema: raw
     models_schema: analytics

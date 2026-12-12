@@ -22,7 +22,7 @@ The same loader handles three layouts:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -78,6 +78,9 @@ class TaskBundle:
     root: Path | None = None
     source_data_dir: Path | None = None
     private_dir: Path | None = None
+    # Host folder that relative source paths are resolved against instead of
+    # ``root`` (hidden-data replay points it at a perturbed copy of the sources).
+    source_root: Path | None = None
 
     @property
     def model_names(self) -> list[str]:
@@ -105,8 +108,14 @@ class TaskBundle:
         """Host path of a local (toy) source file."""
         if self.source_data_dir is None or table.path is None:
             raise ValueError(f"task {self.name}: source {table.name} has no local file")
-        path = (self.root / table.path) if self.root else Path(table.path)
+        base = self.source_root or self.root
+        path = (base / table.path) if base else Path(table.path)
         return path.resolve()
+
+    def with_source_root(self, source_root: Path) -> TaskBundle:
+        """The same task reading its source files from ``source_root/<table.path>``."""
+        root = Path(source_root)
+        return replace(self, source_root=root, source_data_dir=root / SOURCE_DATA_DIR_NAME)
 
 
 def parse_source_tables(config: dict[str, Any]) -> tuple[SourceTable, ...]:

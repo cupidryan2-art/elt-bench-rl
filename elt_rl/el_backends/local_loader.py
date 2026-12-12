@@ -11,16 +11,20 @@ and calls ``run_sync``. ``append`` behaves like Airbyte's full_refresh_append:
 syncing twice loads every row twice, so duplicate-sync mistakes are visible in
 the raw row counts.
 
-Source files are read on the host; they are never mounted into the sandbox.
+Source files are read on the host; they are never mounted into the sandbox. The
+load goes through ``adapter.load_session`` (copy-on-write of ``raw.duckdb``): the
+EL backend is the only writer of the raw zone.
 """
 
 from __future__ import annotations
 
 import re
 
+import duckdb
 import yaml
 
-from elt_rl.destinations.base import DestinationAdapter, Namespace
+from elt_rl.destinations.base import DestinationAdapter, Fingerprint, Namespace
+from elt_rl.destinations.duckdb_adapter import fingerprint_relation
 from elt_rl.el_backends.base import (
     ELConfigError,
     ExtractLoadBackend,
@@ -67,6 +71,17 @@ def parse_el_config(text: str, task: TaskBundle) -> list[dict[str, str]]:
     return streams
 
 
+def source_reader(task: TaskBundle, table) -> tuple[str, str]:
+    """(DuckDB relation SQL with one ``?`` parameter, host path) for a source table."""
+    path = str(task.source_file(table))
+    fmt = (table.format or path.rsplit(".", 1)[-1]).lower()
+    if fmt == "csv":
+        return "read_csv(?, header = true, auto_detect = true)", path
+    if fmt in ("jsonl", "ndjson", "json"):
+        return "read_json(?, format = 'newline_delimited')", path
+    raise ELConfigError(f"source {table.name}: unsupported format {fmt!r}")
+
+
 class LocalLoaderBackend(ExtractLoadBackend):
     name = "local_loader"
 
@@ -79,24 +94,15 @@ class LocalLoaderBackend(ExtractLoadBackend):
         streams = parse_el_config(config_text, task)
         tables = {t.name: t for t in task.source_tables}
         report = SyncReport()
-        con = self.adapter.connect_for_load(namespace)
-        try:
-            schema = namespace.raw_schema
+        with self.adapter.load_session(namespace) as con:
             for s in streams:
-                table = tables[s["source"]]
-                path = str(task.source_file(table))
-                fmt = (table.format or path.rsplit(".", 1)[-1]).lower()
-                if fmt == "csv":
-                    reader = "read_csv(?, header = true, auto_detect = true)"
-                elif fmt in ("jsonl", "ndjson", "json"):
-                    reader = "read_json(?, format = 'newline_delimited')"
-                else:
-                    raise ELConfigError(f"source {table.name}: unsupported format {fmt!r}")
-                dest = f'"{schema}"."{s["destination_table"]}"'
+                reader, path = source_reader(task, tables[s["source"]])
+                name = s["destination_table"]
+                dest = f'raw.main."{name}"'
                 exists = con.execute(
                     "SELECT count(*) FROM information_schema.tables "
-                    "WHERE table_schema = ? AND table_name = ?",
-                    [schema, s["destination_table"]],
+                    "WHERE table_catalog = 'raw' AND table_schema = 'main' AND table_name = ?",
+                    [name],
                 ).fetchone()[0]
                 n_src = con.execute(f"SELECT count(*) FROM {reader}", [path]).fetchone()[0]
                 if s["sync_mode"] == "overwrite" or not exists:
@@ -107,13 +113,25 @@ class LocalLoaderBackend(ExtractLoadBackend):
                 report.streams.append(
                     StreamResult(
                         source=s["source"],
-                        destination_table=s["destination_table"],
+                        destination_table=name,
                         sync_mode=s["sync_mode"],
                         rows_loaded=n_src,
                         rows_in_table=n_table,
                     )
                 )
-            con.execute("CHECKPOINT")
+        return report
+
+    def expected_fingerprints(self, task: TaskBundle) -> dict[str, Fingerprint] | None:
+        """What each raw table must contain after one correct sync: the source file
+        read with the same reader, fingerprinted in a scratch in-memory database."""
+        if task.source_data_dir is None:
+            return None
+        con = duckdb.connect()
+        try:
+            out = {}
+            for t in task.source_tables:
+                reader, path = source_reader(task, t)
+                out[t.name] = fingerprint_relation(con, reader, [path])
+            return out
         finally:
             con.close()
-        return report

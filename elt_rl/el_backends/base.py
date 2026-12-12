@@ -10,7 +10,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 
-from elt_rl.destinations.base import DestinationAdapter, Namespace
+from elt_rl.destinations.base import DestinationAdapter, Fingerprint, Namespace
 from elt_rl.tasks.loader import TaskBundle
 
 
@@ -54,3 +54,9 @@ class ExtractLoadBackend(ABC):
 
         Raises ELConfigError for agent mistakes (shown to the agent as tool output).
         """
+
+    def expected_fingerprints(self, task: TaskBundle) -> dict[str, Fingerprint] | None:
+        """Expected raw-table fingerprints after one correct sync, keyed by source
+        table; None if this backend cannot compute them (the grader then checks row
+        counts only)."""
+        return None

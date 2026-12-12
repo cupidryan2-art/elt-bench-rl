@@ -54,6 +54,16 @@ class TableData:
     rows: list[tuple[Any, ...]]
 
 
+@dataclass(frozen=True)
+class Fingerprint:
+    """Order-insensitive content summary of a table: row count, a multiset hash of
+    its rows (sum of per-row hashes, so duplicates count) and its column signature."""
+
+    rows: int
+    content_hash: str
+    columns: tuple[str, ...]
+
+
 @dataclass
 class QueryResult:
     columns: list[str]
@@ -125,10 +135,59 @@ class DestinationAdapter(ABC):
         """Return config.yaml with the destination block pointed at the namespace."""
 
     def sandbox_mounts(self, namespace: Namespace) -> list[Mount]:
-        """Host paths the sandbox needs (DuckDB: the rollout's database folder)."""
+        """Host paths the sandbox needs. Must be read-only: the sandbox never gets a
+        writable host path (DuckDB: the rollout's raw database folder, read-only)."""
         return []
+
+    # --- warehouse state that lives inside the sandbox -----------------------
+    # A local warehouse whose models database is written by dbt inside the sandbox
+    # keeps that database in a size-limited tmpfs of the sandbox (not on a host
+    # mount), and the host works on snapshots pulled with these hooks. Cloud
+    # warehouses return None / {} and need none of this.
+    def sandbox_state_dir(self, namespace: Namespace) -> str | None:
+        """Sandbox folder (a tmpfs) holding the agent-writable warehouse files."""
+        return None
+
+    def sandbox_state_names(self, namespace: Namespace) -> list[str]:
+        """File names in :meth:`sandbox_state_dir` that make up the warehouse state."""
+        return []
+
+    def initial_sandbox_state(self, namespace: Namespace) -> dict[str, bytes]:
+        """Files to put into :meth:`sandbox_state_dir` when the sandbox starts."""
+        return {}
+
+    def store_sandbox_state(self, namespace: Namespace, files: dict[str, bytes]) -> None:
+        """Store a snapshot pulled from the sandbox (names missing from ``files`` are
+        removed on the host). The grader and sql_query read the snapshot."""
+        return None
+
+    # --- content checks -------------------------------------------------------
+    def table_fingerprint(
+        self, namespace: Namespace, schema: str, table: str
+    ) -> Fingerprint | None:
+        """Content fingerprint of a table, or None if it does not exist.
+
+        Raises NotImplementedError when the warehouse has no fingerprint support;
+        the grader then falls back to row counts.
+        """
+        raise NotImplementedError
 
     # --- write path used by EL backends --------------------------------------
     @abstractmethod
     def connect_for_load(self, namespace: Namespace) -> Any:
-        """A writable connection to the namespace for an EL backend (host side)."""
+        """A writable host connection to the namespace (raw and models)."""
+
+    def load_session(self, namespace: Namespace) -> Any:
+        """Context manager yielding a writable connection for an EL backend.
+        Default: :meth:`connect_for_load`, closed on exit."""
+        import contextlib
+
+        @contextlib.contextmanager
+        def _session():
+            con = self.connect_for_load(namespace)
+            try:
+                yield con
+            finally:
+                con.close()
+
+        return _session()

@@ -46,8 +46,10 @@ def test_missing_file_is_not_recreated(adapter: DuckDBAdapter):
     ns = adapter.create_namespace("r3")
     Path(ns.database).unlink()
     with pytest.raises(FileNotFoundError):
-        adapter.row_count(ns, "raw", "x")
+        adapter.row_count(ns, "analytics", "x")
     assert not Path(ns.database).exists()
+    # Phase 2: the raw zone is a separate file the agent cannot delete.
+    assert adapter.row_count(ns, "raw", "x") is None
 
 
 def test_dbt_profile_and_config(adapter: DuckDBAdapter):
