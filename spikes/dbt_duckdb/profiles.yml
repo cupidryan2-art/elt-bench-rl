@@ -1,0 +1,7 @@
+toy_elt:
+  target: dev
+  outputs:
+    dev:
+      type: duckdb
+      path: toy.duckdb
+      threads: 4

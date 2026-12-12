@@ -1,0 +1,6 @@
+order_id,customer_id,amount,status
+101,1,20.00,completed
+102,1,35.50,completed
+103,2,10.00,cancelled
+104,2,42.25,completed
+105,3,7.75,completed

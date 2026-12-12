@@ -1,0 +1,11 @@
+name: toy_elt
+version: "1.0.0"
+profile: toy_elt
+model-paths: ["models"]
+seed-paths: ["seeds"]
+test-paths: ["tests"]
+models:
+  toy_elt:
+    +materialized: table
+flags:
+  send_anonymous_usage_stats: false

@@ -1,0 +1,10 @@
+version: 2
+models:
+  - name: customer_orders
+    columns:
+      - name: customer_id
+        data_tests: [unique, not_null]
+  - name: region_revenue
+    columns:
+      - name: region
+        data_tests: [unique, not_null]

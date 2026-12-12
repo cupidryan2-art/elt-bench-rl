@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+
+# secrets and environments
+.env
+.venv/
+spikes/**/.venv
+
+# references and data
+refs/
+data/
+*.duckdb
+
+# misc
+.DS_Store
+
+# dbt artifacts in spikes
+spikes/**/target/
+spikes/**/logs/
+spikes/**/dbt_packages/
+spikes/**/.user.yml
