@@ -1,0 +1,5 @@
+streams:
+- source: stations
+  sync_mode: overwrite
+- source: readings
+  sync_mode: overwrite

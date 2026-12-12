@@ -1,0 +1,6 @@
+column_name,column_description
+ticket_id,Unique id of the ticket
+agent_id,"Agent assigned to the ticket, NULL if unassigned"
+priority,"Priority: low, medium or high"
+opened_at,Timestamp when the ticket was opened
+closed_at,"Timestamp when the ticket was closed, NULL if still open"

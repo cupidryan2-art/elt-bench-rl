@@ -1,0 +1,54 @@
+models:
+- name: order_lines
+  description: Each record represents one order enriched with book information.
+  columns:
+  - name: order_id
+    description: Unique id of the order.
+  - name: customer_id
+    description: Customer who placed the order.
+  - name: book_id
+    description: Book that was ordered.
+  - name: title
+    description: Title of the book.
+  - name: genre
+    description: Genre of the book.
+  - name: order_date
+    description: Date the order was placed.
+  - name: quantity
+    description: Number of copies ordered.
+  - name: revenue
+    description: quantity * price * (1 - discount), treating a NULL discount as 0, rounded to 2 decimal
+      places.
+  - name: is_discounted
+    description: True if the order has a discount greater than 0, else false.
+- name: genre_sales
+  description: Each record represents one book genre that has at least one order. Build it on top of order_lines.
+  columns:
+  - name: genre
+    description: Genre of the book.
+  - name: num_orders
+    description: Number of orders for books of this genre.
+  - name: total_quantity
+    description: Total number of copies ordered.
+  - name: total_revenue
+    description: Sum of order revenue, rounded to 2 decimal places.
+  - name: avg_revenue_per_order
+    description: Average order revenue, rounded to 4 decimal places.
+  - name: has_bulk_order
+    description: True if any order of this genre has a quantity of 5 or more, else false.
+- name: customer_summary
+  description: Each record represents one customer (including customers without orders).
+  columns:
+  - name: customer_id
+    description: Unique id of the customer.
+  - name: name
+    description: Full name of the customer.
+  - name: is_member
+    description: Whether the customer has a loyalty membership.
+  - name: num_orders
+    description: Number of orders, 0 if the customer has none.
+  - name: total_spent
+    description: Sum of order revenue (as in order_lines) rounded to 2 decimal places, 0 if the customer
+      has no orders.
+  - name: last_order_date
+    description: Date of the most recent order, NULL if the customer has no orders.

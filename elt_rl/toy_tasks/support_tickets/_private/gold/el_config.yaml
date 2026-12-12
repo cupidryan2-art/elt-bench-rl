@@ -1,0 +1,7 @@
+streams:
+- source: agents
+  sync_mode: overwrite
+- source: tickets
+  sync_mode: overwrite
+- source: ticket_events
+  sync_mode: overwrite

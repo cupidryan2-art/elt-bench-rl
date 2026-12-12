@@ -1,0 +1,18 @@
+flat_files:
+- format: csv
+  path: source_data/agents.csv
+  sync_mode: full_refresh_append
+  table: agents
+- format: csv
+  path: source_data/tickets.csv
+  sync_mode: full_refresh_append
+  table: tickets
+- format: jsonl
+  path: source_data/ticket_events.jsonl
+  sync_mode: full_refresh_append
+  table: ticket_events
+duckdb:
+  config:
+    database: /warehouse/warehouse.duckdb
+    raw_schema: raw
+    models_schema: analytics

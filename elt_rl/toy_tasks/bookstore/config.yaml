@@ -1,0 +1,18 @@
+flat_files:
+- format: csv
+  path: source_data/books.csv
+  sync_mode: full_refresh_append
+  table: books
+- format: csv
+  path: source_data/customers.csv
+  sync_mode: full_refresh_append
+  table: customers
+- format: jsonl
+  path: source_data/orders.jsonl
+  sync_mode: full_refresh_append
+  table: orders
+duckdb:
+  config:
+    database: /warehouse/warehouse.duckdb
+    raw_schema: raw
+    models_schema: analytics

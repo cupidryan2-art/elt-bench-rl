@@ -1,0 +1,7 @@
+customer_id,name,country,is_member
+101,Ana Ruiz,ES,true
+102,Ben Okafor,NG,false
+103,Chen Wei,CN,true
+104,Dana Novak,CZ,false
+105,Eli Cohen,IL,true
+106,Fay Moreau,FR,false

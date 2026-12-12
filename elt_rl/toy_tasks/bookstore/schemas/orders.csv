@@ -1,0 +1,7 @@
+column_name,column_description
+order_id,Unique id of the order
+customer_id,Customer who placed the order
+book_id,Book that was ordered
+quantity,Number of copies ordered
+order_date,Date the order was placed
+discount,"Discount fraction applied to the order (e.g. 0.1 = 10%), may be NULL"

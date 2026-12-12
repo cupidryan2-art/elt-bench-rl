@@ -1,0 +1,7 @@
+streams:
+- source: books
+  sync_mode: overwrite
+- source: customers
+  sync_mode: overwrite
+- source: orders
+  sync_mode: overwrite

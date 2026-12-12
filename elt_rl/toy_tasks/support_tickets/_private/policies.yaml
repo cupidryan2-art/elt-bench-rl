@@ -1,0 +1,3 @@
+wrong_model:
+  model: team_summary
+  column: team_close_rate

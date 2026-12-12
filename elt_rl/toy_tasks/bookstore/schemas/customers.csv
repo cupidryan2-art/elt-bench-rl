@@ -1,0 +1,5 @@
+column_name,column_description
+customer_id,Unique id of the customer
+name,Full name of the customer
+country,ISO country code of the customer
+is_member,Whether the customer has a loyalty membership

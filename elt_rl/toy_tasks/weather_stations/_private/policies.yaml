@@ -1,0 +1,3 @@
+wrong_model:
+  model: station_stats
+  column: avg_temp_c

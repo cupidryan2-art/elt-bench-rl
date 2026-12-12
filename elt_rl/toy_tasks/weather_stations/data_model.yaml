@@ -1,0 +1,36 @@
+models:
+- name: daily_readings
+  description: Each record represents one daily reading of one station.
+  columns:
+  - name: station_id
+    description: Station that produced the reading.
+  - name: reading_date
+    description: Day of the reading.
+  - name: temp_c
+    description: Mean temperature in Celsius (NULL if missing).
+  - name: temp_f
+    description: Temperature in Fahrenheit, temp_c * 9 / 5 + 32, rounded to 2 decimal places; NULL if
+      temp_c is NULL.
+  - name: is_rainy
+    description: True if rain_mm is greater than 0, else false.
+- name: station_stats
+  description: Each record represents one station. Build it on top of daily_readings.
+  columns:
+  - name: station_id
+    description: Unique id of the station.
+  - name: name
+    description: Name of the station.
+  - name: region
+    description: Region of the station.
+  - name: elevation_m
+    description: Elevation in meters (NULL if unknown).
+  - name: num_readings
+    description: Number of daily readings of the station.
+  - name: avg_temp_c
+    description: Average of the non-NULL temp_c values, rounded to 3 decimal places.
+  - name: max_temp_c
+    description: Highest temp_c of the station.
+  - name: rainy_days
+    description: Number of readings where it rained.
+  - name: missing_temp_readings
+    description: Number of readings whose temp_c is NULL.

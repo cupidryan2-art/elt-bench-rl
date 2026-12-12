@@ -1,0 +1,5 @@
+column_name,column_description
+book_id,Unique id of the book
+title,Title of the book
+genre,Genre of the book
+price,List price of one copy in USD

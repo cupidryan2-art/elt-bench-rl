@@ -1,0 +1,5 @@
+column_name,column_description
+event_id,Unique id of the event
+ticket_id,Ticket the event belongs to
+event_type,Type of event
+created_at,Timestamp of the event

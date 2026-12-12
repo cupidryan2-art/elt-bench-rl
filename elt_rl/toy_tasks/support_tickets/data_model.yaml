@@ -1,0 +1,48 @@
+models:
+- name: ticket_facts
+  description: Each record represents one ticket.
+  columns:
+  - name: ticket_id
+    description: Unique id of the ticket.
+  - name: agent_id
+    description: Assigned agent, NULL if unassigned.
+  - name: priority
+    description: Priority of the ticket.
+  - name: is_closed
+    description: True if the ticket has a closed_at timestamp, else false.
+  - name: resolution_hours
+    description: Hours between opened_at and closed_at (minutes / 60.0), rounded to 2 decimal places;
+      NULL if the ticket is not closed.
+  - name: num_events
+    description: Number of events of the ticket, 0 if none.
+- name: agent_performance
+  description: Each record represents one agent (including agents without tickets). Build it on top of
+    ticket_facts.
+  columns:
+  - name: agent_id
+    description: Unique id of the agent.
+  - name: name
+    description: Name of the agent.
+  - name: team
+    description: Team of the agent.
+  - name: tickets_assigned
+    description: Number of tickets assigned to the agent.
+  - name: tickets_closed
+    description: Number of those tickets that are closed.
+  - name: close_rate
+    description: tickets_closed / tickets_assigned rounded to 4 decimal places; NULL if the agent has
+      no tickets.
+  - name: avg_resolution_hours
+    description: Average resolution_hours of the agent's closed tickets, rounded to 2 decimal places;
+      NULL if the agent has no closed ticket.
+- name: team_summary
+  description: Each record represents one team. Build it on top of agent_performance.
+  columns:
+  - name: team
+    description: Name of the team.
+  - name: num_agents
+    description: Number of agents in the team.
+  - name: total_tickets
+    description: Total tickets assigned to the team's agents.
+  - name: team_close_rate
+    description: Total closed tickets / total assigned tickets of the team, rounded to 4 decimal places.

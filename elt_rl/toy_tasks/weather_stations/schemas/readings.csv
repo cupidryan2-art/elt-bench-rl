@@ -1,0 +1,5 @@
+column_name,column_description
+station_id,Station that produced the reading
+reading_date,Day of the reading
+temp_c,"Mean temperature of the day in Celsius, NULL if the sensor failed"
+rain_mm,Rainfall of the day in millimeters

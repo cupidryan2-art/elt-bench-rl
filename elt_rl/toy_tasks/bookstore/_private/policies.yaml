@@ -1,0 +1,3 @@
+wrong_model:
+  model: genre_sales
+  column: total_revenue

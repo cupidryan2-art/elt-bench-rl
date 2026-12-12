@@ -1,0 +1,4 @@
+column_name,column_description
+agent_id,Unique id of the support agent
+name,Name of the agent
+team,Team the agent belongs to
