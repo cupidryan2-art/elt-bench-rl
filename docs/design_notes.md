@@ -220,3 +220,65 @@ hidden replay runs concurrently with it.
   `enable_external_access = false`.
 * `fork_bomb` / `disk_fill` / `peek_gt` / `background_mutator` run on one toy task each
   (the others on all three) to keep `make integration` at about 2–3 minutes.
+
+## Phase 3 decisions
+
+P3-1. **Free tier by default, paid only behind `--allow-paid` + budget guard.** The price
+   table is a config file copied from the public `models.json` with a date
+   (`elt_rl/configs/tinker_prices.yaml`); an unknown model is refused. The bound assumes
+   no prompt-cache hit, so it over-estimates.
+P3-2. **HTTP 402 is fatal immediately.** The SDK pauses and retries 402 for up to an
+   hour; we patch `InternalClientHolder._should_pause_on_billing` to fail at once and
+   cancel the run (cleanup is shielded, sandboxes are still removed). Reason: a $0
+   prepaid balance also blocks the free tier, and the instruction is to stop, not wait.
+P3-3. **Our builder sets its own rollout strategy and termination policy.** If either
+   is left `None`, `rl.train.main` fills in the model default by wrapping the builder.
+   For Inkling that means `agentic()` clamping (`zero_reward_on_limit=True`) and
+   `MinViableGroup(max_retries=3)`, whose retries call `make_envs` again while siblings
+   run (our `make_envs` resets the group). A wrapper also bypasses
+   `ELTEnvGroupBuilder.run`. Ours: no clamping, `MinViableGroup(min_successful=ceil(G/2),
+   max_retries=0)`. `train.py` asserts both the policy and "not wrapped" before any
+   Tinker call and again on the dataset the loop really uses.
+P3-4. **Infra errors: classify, retry once, then exclude** (rule given for Phase 3). Whose
+   fault a failed `docker exec` is, is decided by a probe exec and host-side evidence
+   (`docker inspect` OOMKilled / exited, `docker stats` pids and memory, cgroup
+   `pids.events` / `memory.events`, `df`). Only "container unreachable and no limit
+   evidence" counts as infrastructure. Printing "Error response from daemon" from the
+   agent's own command does not (the probe succeeds), and killing PID 1 does not
+   (container exited without us stopping it). Excluded trajectories get no gradient, so
+   a policy cannot be pushed toward producing them.
+P3-5. **Health metrics through one hook.** `prepare_minibatch` is the only place in the
+   cookbook loop that sees the exact groups that are trained on, so `training_hooks`
+   wraps it (plus `_train_step_and_publish` to record the loss and that `optim_step`
+   returned). The hooks are module attributes restored after the run.
+P3-6. **Warm-up task** `warmup`: one CSV (20 orders), one model (`completed_sales`:
+   filtered count + sum, rounded, `0` for no completed order), same bundle format, gold,
+   ground truth (8 gold turns) and hidden variant. It gives a weak model a task it can
+   finish within 20 turns.
+P3-7. **Transcripts in the builder.** `compute_group_rewards` records which env produced
+   which trajectory; `run()` writes one JSONL per group (messages from the message env's
+   history, per-turn token counts, parse errors, reward breakdown, infra status) before
+   excluding infra errors, so excluded trajectories are still inspectable.
+
+### Test changes required by Phase 3
+
+* `test_task_loader.py`: the toy list includes `warmup`; the Phase 1 shape test
+  (2–4 sources, 2–3 models, a `ref`) now runs on the three Phase 1 tasks, and a
+  separate test checks the warm-up shape.
+* `test_env_unit.py::test_dataset_builder_batches`: counts derive from the number of
+  toy tasks (was hard-coded 3).
+* `test_grader.py::build`: the host-side model order lists `completed_sales`.
+* `test_hardening_units.py::FrozenSandbox`: the test double has the new sandbox
+  attributes (`infra_failures`, `last_export_error`, `classify_failure`).
+
+### Deviations from the Phase 3 spec
+
+* R0–R2 were not completed: the preflight got HTTP 402 and the run stopped, per the
+  user's instruction to stop at a $0 balance. Everything after the preflight is
+  untested against the live service.
+* "Warmup gold scores 1.0 (scripted, no Tinker)": as a unit test, the gold SQL is run
+  host-side and graded (`test_grader.py::test_gold_scores_one[warmup]`, no Docker);
+  the scripted gold policy through the sandbox is in `make integration`
+  (`test_scripted_policies.py`, parametrized over all toy tasks).
+* The reported loss is the importance-sampling surrogate recomputed from the
+  forward-backward log-probs; the cookbook logs only optimizer metrics.

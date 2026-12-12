@@ -11,7 +11,10 @@ warehouse, a small local loader instead of Airbyte, scripted (no-LLM) policies. 
 (this state) hardens the reward against hacking: read-only raw zone with content checks,
 replay of the submitted pipeline, replay on hidden perturbed data, freeze-on-submit,
 grading of every trajectory however it ended, and adversarial scripted policies that
-prove each defense. No Tinker calls, no API keys.
+prove each defense. Phase 3 hooks the environment to Tinker (`elt_rl/train.py`: budget
+guard, termination-policy assertion, health metrics, transcripts, infra-error
+handling, a `warmup` toy task); its live runs are blocked by a Tinker billing error
+(HTTP 402) so far: see [docs/rl_run.md](docs/rl_run.md).
 
 Background and repo findings: [docs/phase0_recon.md](docs/phase0_recon.md). Decisions:
 [docs/design_notes.md](docs/design_notes.md). Loopholes and defenses:
@@ -54,11 +57,13 @@ Background and repo findings: [docs/phase0_recon.md](docs/phase0_recon.md). Deci
  scripts/scripted_rollout.py: drives the message-level env with scripted messages
 ```
 
-Package layout (`elt_rl/`): `tasks/` (bundle loader), `toy_tasks/` (3 synthetic tasks),
+Package layout (`elt_rl/`): `tasks/` (bundle loader), `toy_tasks/` (4 synthetic tasks),
 `destinations/` (adapter interface, DuckDB, Snowflake stub, SQL guard), `el_backends/`
 (interface, local loader, Airbyte stub), `sandbox/` (Dockerfile + `LocalDockerSandbox`),
 `tools.py`, `grader.py`, `hidden_data.py`, `health.py`, `prompts.py`, `env.py`,
-`scripted.py`.
+`scripted.py`; Phase 3: `train.py` (CLI for R0–R2), `budget.py` +
+`configs/tinker_prices.yaml` (cost guard), `tinker_setup.py` (key from `.env`, 402 stop,
+preflight), `transcripts.py`.
 
 Reward: `0.3 * EL + 0.6 * T_model + 0.1 * T_col` (configurable), where EL = fraction of
 source tables whose raw table has the right content (row count + content fingerprint),
@@ -84,7 +89,7 @@ make integration
 ```
 
 `make integration` builds the sandbox image (`make sandbox-image`) and runs
-`pytest -m integration` (37 tests, about 2–3 minutes: every rollout is also replayed). To watch
+`pytest -m integration` (46 tests, about 3 minutes: every rollout is also replayed). To watch
 single rollouts, including the adversarial policies:
 
 ```bash
@@ -97,6 +102,31 @@ sandbox) and `scripts/time_grading.py` (grading time: live / + replay / + hidden
 Other targets: `make test` (unit tests, no Docker), `make lint` (ruff + format check),
 `make ground-truth` (rebuild toy ground truth by running the gold solutions),
 `make clean-sandboxes` (remove containers left by a crashed run).
+
+## Phase 3: running the RL step (needs a Tinker key)
+
+Put `TINKER_API_KEY=...` in `.env` (gitignored; nothing else is read from it, and the
+key is never printed or logged). Default model: the free tier
+`thinkingmachines/Inkling-2-Mini:peft:65536:free` (renderer `tml_v0`); a paid model
+needs `--allow-paid` and passes the same budget guard (`--max-usd`, default 0).
+
+```bash
+uv run python -m elt_rl.train r0
+```
+
+```bash
+uv run python -m elt_rl.train r1 --tasks warmup
+```
+
+```bash
+uv run python -m elt_rl.train r2
+```
+
+Each run writes `runs/<run>/` (gitignored): `run.log`, `report.json`, the cookbook's
+`metrics.jsonl` / `checkpoints.jsonl`, `health.jsonl`, `transcripts/*.jsonl`,
+`best_trajectory.md`, `worst_trajectory.md`. HTTP 402 from Tinker (e.g. a $0 balance)
+stops a run at once (exit code 3). `make tinker-test` runs the live checks (skipped
+without a key); `make test` and `make integration` never need the key.
 
 ## How to add a new warehouse
 
@@ -126,4 +156,4 @@ the Phase 4 plan in its docstrings; the EL side has the same pattern
 |---|---|
 | 1. credential-free local integration test | **done**: `make integration` (DuckDB + local loader + Docker sandbox, scripted policies); Phase 2 added replay + hidden-data grading and 8 adversarial policies with reward bounds ([docs/reward_hacking.md](docs/reward_hacking.md)) |
 | 2. credentialed rollout on an official ELT-Bench task | not started (Phase 4: `SnowflakeAdapter`, `AirbyteBackend`, task `trains`); the loader already reads the official `trains` bundle |
-| 3. one Tinker RL step with execution-derived rewards | not started (Phase 3); `ELTDatasetBuilder` / `ELTEnvGroupBuilder` are the entry points for `tinker_cookbook.rl.train`; rewards are computed in `compute_group_rewards`, reward-signal health metrics are in `elt_rl/health.py` |
+| 3. one Tinker RL step with execution-derived rewards | **implemented, not yet run**: `python -m elt_rl.train r2` runs the cookbook's `rl.train.main` with our dataset, rewards from `compute_group_rewards` (live + replay + hidden grading), our termination policy (asserted), health metrics in the training log, transcripts. The live run stopped at the preflight: Tinker returned HTTP 402 (the free tier needs a positive prepaid balance), so no step was taken; cost $0. Details and reproduce commands: [docs/rl_run.md](docs/rl_run.md) |
