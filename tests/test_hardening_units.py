@@ -252,6 +252,12 @@ class FrozenSandbox:
     def __init__(self, ns):
         self.ns = ns
         self.calls: list[str] = []
+        self.infra_failures: list[str] = []
+        self.last_export_error: str | None = None
+
+    async def classify_failure(self):
+        self.calls.append("classify")
+        return "healthy"
 
     async def suspend(self):
         self.calls.append("suspend")

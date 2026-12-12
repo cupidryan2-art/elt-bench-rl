@@ -51,7 +51,12 @@ def batch_health_metrics(trajectory_groups: Sequence[Any]) -> dict[str, float]:
     zero_var = 0
     stops: Counter[str] = Counter()
     replay_mismatch = hidden_mismatch = 0.0
+    infra_errors = 0
     for tg in trajectory_groups:
+        # Phase 3: trajectories removed as infra_error (env.exclude_infra_errors).
+        infra_errors += sum(
+            getattr(e, "error_type", "") == "InfraError" for e in getattr(tg, "rollout_errors", [])
+        )
         group_rewards = list(tg.get_total_rewards())
         rewards += group_rewards
         if group_rewards and max(group_rewards) - min(group_rewards) <= ZERO_VARIANCE_EPS:
@@ -68,6 +73,7 @@ def batch_health_metrics(trajectory_groups: Sequence[Any]) -> dict[str, float]:
         "health/reward_min": min(rewards) if rewards else 0.0,
         "health/replay_mismatch_count": replay_mismatch,
         "health/hidden_mismatch_count": hidden_mismatch,
+        "health/infra_error_count": float(infra_errors),
     }
     for reason, n in sorted(stops.items()):
         out[f"health/termination/{reason}"] = float(n)

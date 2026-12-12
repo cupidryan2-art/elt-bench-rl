@@ -21,6 +21,13 @@ Grading (Phase 2):
   pipeline in a fresh namespace + sandbox, and (tasks with a gold solution)
   a replay on hidden perturbed source data; see :meth:`ELTRollout.final_grade`.
   Without ``submit`` the reward is the grade minus ``no_submit_penalty``.
+
+Infrastructure errors (Phase 3): a Docker-level failure that the sandbox did not
+cause by hitting its limits (see :meth:`LocalDockerSandbox.classify_failure`) is
+retried once (exec, freeze, replay). If it fails again the trajectory is marked
+``infra_error``: :meth:`ELTEnvGroupBuilder.run` removes it from the group (no
+reward, no gradient) and records it as a ``RolloutError("InfraError", ...)``.
+A sandbox that hit its limits (fork bomb, disk fill, OOM) keeps its grade.
 """
 
 from __future__ import annotations
@@ -34,11 +41,14 @@ import time
 import uuid
 import weakref
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import chz
 import yaml
+from tinker_cookbook.completers import TokenCompleter
+from tinker_cookbook.exceptions import AllTrajectoriesFailedError
 from tinker_cookbook.renderers.base import Message, Renderer
 from tinker_cookbook.rl.message_env import EnvFromMessageEnv
 from tinker_cookbook.rl.rollout_limits import (
@@ -47,18 +57,21 @@ from tinker_cookbook.rl.rollout_limits import (
     TerminationRewardPolicy,
 )
 from tinker_cookbook.rl.rollout_presets import RolloutConfig
+from tinker_cookbook.rl.rollout_strategy import MinViableGroup, RolloutStrategy
 from tinker_cookbook.rl.types import (
     Env,
     EnvGroupBuilder,
     Metrics,
     RLDataset,
     RLDatasetBuilder,
+    RolloutError,
     Trajectory,
+    TrajectoryGroup,
 )
 from tinker_cookbook.tool_use import build_agent_tool_env
 from tinker_cookbook.tool_use.agent_tool_message_env import AgentToolMessageEnv, RewardFn
 
-from elt_rl import grader, hidden_data
+from elt_rl import grader, hidden_data, transcripts
 from elt_rl.destinations.base import DestinationAdapter, Namespace
 from elt_rl.destinations.duckdb_adapter import DuckDBAdapter
 from elt_rl.el_backends.base import ExtractLoadBackend
@@ -77,6 +90,13 @@ from elt_rl.tasks.loader import TOY_TASKS_DIR, TaskBundle, load_task
 from elt_rl.tools import WORKDIR, ELTTools, ToolConfig
 
 logger = logging.getLogger(__name__)
+
+
+class InfraError(RuntimeError):
+    """A Docker / host failure that is not the agent's doing and survived a retry."""
+
+
+INFRA_ERROR_TYPE = "InfraError"
 
 
 @chz.chz
@@ -118,6 +138,11 @@ class ELTEnvConfig:
     max_artifact_bytes: int = 8 * 1024 * 1024
     grader_timeout_s: float = 900.0
     max_concurrent_replays: int = 4
+    # Groups whose sandboxes run at the same time in one process (Phase 2 D3:
+    # 2 groups x 4 + 4 replays <= 12 sandboxes in OrbStack's 8 GiB).
+    max_concurrent_groups: int = 2
+    # Phase 3: write every trajectory (messages, tool calls, reward breakdown) here.
+    transcript_dir: str | None = None
     # Reward weights.
     w_el: float = 0.3
     w_model: float = 0.6
@@ -184,16 +209,21 @@ def new_rollout_id(task_name: str) -> str:
 
 
 ARTIFACT_EXCLUDES = ["target", "logs", "dbt_packages", ".user.yml", "__pycache__"]
-_replay_sems: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
+_semaphores: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Semaphore]] = (
     weakref.WeakKeyDictionary()
 )
 
 
+def _loop_semaphore(kind: str, n: int) -> asyncio.Semaphore:
+    """One semaphore per event loop and kind (the first caller's ``n`` wins)."""
+    per_loop = _semaphores.setdefault(asyncio.get_running_loop(), {})
+    if kind not in per_loop:
+        per_loop[kind] = asyncio.Semaphore(max(1, n))
+    return per_loop[kind]
+
+
 def _replay_semaphore(n: int) -> asyncio.Semaphore:
-    loop = asyncio.get_running_loop()
-    if loop not in _replay_sems:
-        _replay_sems[loop] = asyncio.Semaphore(n)
-    return _replay_sems[loop]
+    return _loop_semaphore("replay", n)
 
 
 def find_dbt_project(names: Sequence[str]) -> str | None:
@@ -267,7 +297,11 @@ class ELTRollout:
         self.last_grade: grader.GradeResult | None = None
         self.artifacts: dict[str, bytes] = {}
         self.freeze_metrics: dict[str, float] = {}
+        # Set when an infrastructure failure survived its retry (module docstring).
+        self.infra_error: str | None = None
         self._freeze_lock = asyncio.Lock()
+        self._artifacts_ok = False
+        self._state_ok = False
         self._frozen = False
         self._cleaned = False
 
@@ -350,6 +384,10 @@ class ELTRollout:
         Called by ``submit``, by the env-level reward function at episode end and,
         for episodes the env did not see end (parse error, overflow, timeout), by
         :meth:`final_grade`. Grading only reads what was captured here.
+
+        If the copy fails, the sandbox decides whose fault it is: the agent's
+        (healthy container, or limits hit: state counts as missing, as before)
+        or the infrastructure's (retried once, then :attr:`infra_error`).
         """
         async with self._freeze_lock:
             if self._frozen:
@@ -357,28 +395,56 @@ class ELTRollout:
             self._frozen = True
             t0 = time.monotonic()
             suspended = await self.sandbox.suspend()
-            tar = await self.sandbox.export_tar(
-                ["elt"],
-                cwd=WORKDIR,
-                exclude=ARTIFACT_EXCLUDES,
-                max_bytes=self.config.max_artifact_bytes,
-            )
-            self.artifacts = submitted_artifacts(read_tar_members(tar), self.backend.config_path)
-            state_ok = True
-            try:
-                await self._pull_state(self.adapter, self.namespace, self.sandbox)
-            except Exception as e:
-                state_ok = False
-                logger.warning("%s: no warehouse snapshot at freeze: %s", self.rollout_id, e)
-                # No trustworthy snapshot: grade as if the models database were gone.
-                await asyncio.to_thread(self.adapter.store_sandbox_state, self.namespace, {})
+            ok, failure = await self._capture()
+            kind = "ok"
+            retried = False
+            if not ok:
+                kind = await self.sandbox.classify_failure()
+                if kind == "infra":
+                    retried = True
+                    logger.warning(
+                        "%s: freeze failed (%s), retrying once", self.rollout_id, failure
+                    )
+                    ok, failure = await self._capture()
+                    if not ok and await self.sandbox.classify_failure() == "infra":
+                        self.infra_error = f"freeze: {failure}"
+                if not ok:
+                    logger.warning("%s: freeze incomplete (%s): %s", self.rollout_id, kind, failure)
+            if self.sandbox.infra_failures and self.infra_error is None:
+                self.infra_error = self.sandbox.infra_failures[-1]
             await self.sandbox.stop()
             self.freeze_metrics = {
                 "freeze/suspended": float(suspended),
-                "freeze/artifacts_ok": float(tar is not None),
-                "freeze/state_ok": float(state_ok),
+                "freeze/artifacts_ok": float(self._artifacts_ok),
+                "freeze/state_ok": float(self._state_ok),
+                "freeze/limit_hit": float(kind == "limits"),
+                "freeze/retried": float(retried),
                 "time/freeze_s": time.monotonic() - t0,
             }
+
+    async def _capture(self) -> tuple[bool, str | None]:
+        """Copy out artifacts + warehouse state. Returns (complete, failure)."""
+        failures: list[str] = []
+        tar = await self.sandbox.export_tar(
+            ["elt"],
+            cwd=WORKDIR,
+            exclude=ARTIFACT_EXCLUDES,
+            max_bytes=self.config.max_artifact_bytes,
+        )
+        self._artifacts_ok = tar is not None
+        self.artifacts = submitted_artifacts(read_tar_members(tar), self.backend.config_path)
+        # An oversized elt/ folder is the agent's doing, not a failure to retry.
+        if tar is None and self.sandbox.last_export_error != "too_big":
+            failures.append(f"artifacts: {self.sandbox.last_export_error}")
+        self._state_ok = True
+        try:
+            await self._pull_state(self.adapter, self.namespace, self.sandbox)
+        except Exception as e:
+            self._state_ok = False
+            failures.append(f"state: {e} ({self.sandbox.last_export_error})")
+            # No trustworthy snapshot: grade as if the models database were gone.
+            await asyncio.to_thread(self.adapter.store_sandbox_state, self.namespace, {})
+        return not failures, "; ".join(failures) or None
 
     async def reward_fn(self, messages: list[Message]) -> tuple[float, dict[str, float]]:
         """Env-level RewardFn, called when the env sees the episode end: freeze now,
@@ -440,6 +506,8 @@ class ELTRollout:
                 await self._pull_state(self.adapter, ns, sandbox)
             except Exception:
                 await asyncio.to_thread(self.adapter.store_sandbox_state, ns, {})
+            if sandbox.infra_failures:
+                raise InfraError(f"replay {suffix}: {sandbox.infra_failures[-1]}")
             await sandbox.stop()
             built = dbt_built_models(run_results, manifest, ns.models_schema)
             result = await asyncio.to_thread(
@@ -462,6 +530,8 @@ class ELTRollout:
         """The rollout's final reward and metrics (see module docstring)."""
         cfg = self.config
         await self.freeze()  # no-op if the episode end already froze it
+        if self.infra_error:
+            return self._infra_result(stop_reason)
         t0 = time.monotonic()
         gt = await asyncio.to_thread(grader.load_ground_truth, self.task)
         live = await asyncio.to_thread(
@@ -487,12 +557,25 @@ class ELTRollout:
         async def run(label: str, job: tuple) -> tuple[str, grader.GradeResult, dict]:
             async with _replay_semaphore(cfg.max_concurrent_replays):
                 t = time.monotonic()
-                result, info = await self._replay(*job)
+                try:
+                    result, info = await self._replay(*job)
+                    info["retried"] = 0.0
+                except Exception as e:  # Docker / host trouble: retry once
+                    logger.warning("%s replay %s failed (%r), retrying", self.rollout_id, label, e)
+                    try:
+                        result, info = await self._replay(*job)
+                    except Exception as e2:
+                        raise InfraError(f"replay {label}: {e2!r}") from e2
+                    info["retried"] = 1.0
                 info["time_s"] = time.monotonic() - t
                 return label, result, info
 
         t1 = time.monotonic()
-        done = await asyncio.gather(*[run(k, v) for k, v in jobs.items()])
+        try:
+            done = await asyncio.gather(*[run(k, v) for k, v in jobs.items()])
+        except InfraError as e:
+            self.infra_error = str(e)
+            return self._infra_result(stop_reason)
         timings["time/replays_s"] = time.monotonic() - t1
         replays = {label: result for label, result, _ in done}
         combined = grader.combine(live, replays, cfg.weights())
@@ -519,6 +602,17 @@ class ELTRollout:
         timings["time/grade_total_s"] = time.monotonic() - t0
         metrics.update(timings)
         return reward, metrics
+
+    def _infra_result(self, stop_reason: str | None) -> tuple[float, dict[str, float]]:
+        """Placeholder result of an ``infra_error`` trajectory: it is removed from
+        its group before training (:meth:`ELTEnvGroupBuilder.run`)."""
+        logger.warning("%s: infra_error: %s", self.rollout_id, self.infra_error)
+        metrics: dict[str, float] = {"infra_error": 1.0, "reward": 0.0}
+        if stop_reason:
+            metrics[f"termination/{stop_reason}"] = 1.0
+        metrics.update(self.tools.stats.as_metrics())
+        metrics.update(self.freeze_metrics)
+        return 0.0, metrics
 
     # --- envs -----------------------------------------------------------------
     def initial_messages(self, renderer: Renderer | None = None) -> list[Message]:
@@ -585,6 +679,60 @@ async def start_rollouts(
     return rollouts
 
 
+@dataclass
+class RunStats:
+    """Process-wide counters the training loop logs (rollouts run in-process)."""
+
+    infra_excluded: int = 0
+    groups_dropped_infra: int = 0
+    groups_run: int = 0
+
+    def snapshot(self) -> dict[str, float]:
+        return {
+            "infra_error/excluded_trajectories_total": float(self.infra_excluded),
+            "infra_error/dropped_groups_total": float(self.groups_dropped_infra),
+            "groups_run_total": float(self.groups_run),
+        }
+
+
+RUN_STATS = RunStats()
+
+
+def exclude_infra_errors(group: TrajectoryGroup, reasons: Sequence[str | None]) -> TrajectoryGroup:
+    """Remove ``infra_error`` trajectories from a graded group.
+
+    A trajectory is excluded if ``reasons[i]`` is set or its metrics carry
+    ``infra_error``. Each exclusion becomes a ``RolloutError("InfraError", ...)``
+    (the cookbook's ``RolloutErrorCounter`` reports it). The group health metrics
+    are recomputed on the kept trajectories. Raises
+    :class:`AllTrajectoriesFailedError` (the cookbook drops the group) if none is left.
+    """
+    flags = [bool(reasons[i]) or bool(m.get("infra_error")) for i, m in enumerate(group.metrics_G)]
+    if not any(flags):
+        return group
+    keep = [i for i, bad in enumerate(flags) if not bad]
+    errors = list(group.rollout_errors) + [
+        RolloutError(INFRA_ERROR_TYPE, reasons[i] or "infra_error")
+        for i, bad in enumerate(flags)
+        if bad
+    ]
+    if not keep:
+        raise AllTrajectoriesFailedError(
+            f"all {len(flags)} trajectories of the group hit infrastructure errors"
+        )
+    kept = TrajectoryGroup(
+        [group.trajectories_G[i] for i in keep],
+        [group.final_rewards_G[i] for i in keep],
+        [dict(group.metrics_G[i]) for i in keep],
+        rollout_errors=errors,
+    )
+    health = group_health_metrics(kept.get_total_rewards())
+    for m in kept.metrics_G:
+        m.update(health)
+        m["infra_error/excluded_in_group"] = float(len(flags) - len(keep))
+    return kept
+
+
 class ELTEnvGroupBuilder(EnvGroupBuilder):
     """``group_size`` isolated rollouts of one task.
 
@@ -599,19 +747,23 @@ class ELTEnvGroupBuilder(EnvGroupBuilder):
         model_name: str,
         renderer_name: str | None = None,
         config: ELTEnvConfig | None = None,
+        batch_index: int | None = None,
     ):
         self.task_dir = task_dir
         self.group_size = group_size
         self.model_name = model_name
         self.renderer_name = renderer_name
         self.config = config or ELTEnvConfig()
+        self.batch_index = batch_index
         self._rollouts: list[ELTRollout] = []
         self._env_rollout: dict[int, ELTRollout] = {}
+        self._graded: dict[int, tuple[ELTRollout, Env]] = {}
 
     def __getstate__(self) -> dict:
         state = dict(self.__dict__)
         state["_rollouts"] = []
         state["_env_rollout"] = {}
+        state["_graded"] = {}
         return state
 
     def make_renderer(self) -> Renderer:
@@ -642,6 +794,14 @@ class ELTEnvGroupBuilder(EnvGroupBuilder):
         except KeyError:
             raise KeyError("env does not belong to this group") from None
 
+    def rollout_strategy(self) -> RolloutStrategy:
+        """Explicit (Phase 3), so the training loop neither wraps this builder (the
+        wrapper would bypass :meth:`run`) nor applies the model default: for
+        Inkling that is ``MinViableGroup(max_retries=3)``, whose retries call
+        :meth:`make_envs` again while siblings still run. Here a trajectory that
+        raises is dropped without retry; the group survives with at least half."""
+        return MinViableGroup(min_successful=max(1, -(-self.group_size // 2)), max_retries=0)
+
     def termination_policy(self) -> TerminationRewardPolicy:
         """Explicitly no clamping (D1): limit-stopped trajectories keep their grade
         (minus the no-submit penalty). Returning a policy also overrides the
@@ -663,7 +823,62 @@ class ELTEnvGroupBuilder(EnvGroupBuilder):
         out: list[tuple[float, Metrics]] = []
         for reward, metrics in results:
             out.append((reward, {**metrics, **health}))
+        self._graded = {
+            id(t): (r, e) for t, r, e in zip(trajectory_group, rollouts, env_group, strict=True)
+        }
         return out
+
+    async def run(self, policy: TokenCompleter) -> TrajectoryGroup:
+        """The cookbook's group rollout, bounded by ``max_concurrent_groups``,
+        then: write transcripts, drop ``infra_error`` trajectories."""
+        async with _loop_semaphore("group", self.config.max_concurrent_groups):
+            group = await super().run(policy)
+        RUN_STATS.groups_run += 1
+        reasons = []
+        for t in group.trajectories_G:
+            rollout = self._graded.get(id(t), (None, None))[0]
+            reasons.append(rollout.infra_error if rollout is not None else None)
+        if self.config.transcript_dir:
+            try:
+                self._write_transcripts(group, reasons)
+            except Exception as e:  # transcripts must never fail a training step
+                logger.warning("writing transcripts failed: %s", e)
+        n_bad = sum(
+            bool(r) or bool(m.get("infra_error"))
+            for r, m in zip(reasons, group.metrics_G, strict=True)
+        )
+        RUN_STATS.infra_excluded += n_bad
+        try:
+            return exclude_infra_errors(group, reasons)
+        except AllTrajectoriesFailedError:
+            RUN_STATS.groups_dropped_infra += 1
+            raise
+
+    def _write_transcripts(self, group: TrajectoryGroup, reasons: list[str | None]) -> None:
+        assert self.config.transcript_dir
+        task = Path(self.task_dir).name
+        totals = group.get_total_rewards()
+        records = []
+        for i, t in enumerate(group.trajectories_G):
+            rollout, env = self._graded.get(id(t), (None, None))
+            message_env = getattr(env, "message_env", None)
+            records.append(
+                transcripts.trajectory_record(
+                    task=task,
+                    rollout_id=rollout.rollout_id if rollout else "?",
+                    index=i,
+                    trajectory=t,
+                    final_reward=group.final_rewards_G[i],
+                    total_reward=totals[i],
+                    metrics=dict(group.metrics_G[i]),
+                    messages=getattr(message_env, "history", []),
+                    infra_error=reasons[i]
+                    or ("infra_error" if group.metrics_G[i].get("infra_error") else None),
+                )
+            )
+        batch = f"b{self.batch_index:03d}_" if self.batch_index is not None else ""
+        name = f"{batch}{task}_{uuid.uuid4().hex[:8]}"
+        transcripts.write_group(self.config.transcript_dir, name, records)
 
     async def cleanup(self) -> None:
         self._env_rollout = {}
@@ -684,7 +899,10 @@ class ELTDataset(RLDataset):
 
     def get_batch(self, index: int) -> Sequence[ELTEnvGroupBuilder]:
         start = index * self.batch_size
-        return self.builders[start : start + self.batch_size]
+        batch = self.builders[start : start + self.batch_size]
+        for b in batch:
+            b.batch_index = index
+        return batch
 
     def __len__(self) -> int:
         return (len(self.builders) + self.batch_size - 1) // self.batch_size

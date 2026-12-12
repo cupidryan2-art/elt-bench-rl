@@ -19,14 +19,24 @@ One container per rollout:
 Freezing (:meth:`suspend`, then :meth:`export_tar`, then :meth:`stop`): SIGSTOP
 every sandbox process, copy out what the grader needs, then kill the container.
 ``cleanup()`` force-removes the container and is idempotent.
+
+Infrastructure errors (Phase 3): when a ``docker exec`` fails at the Docker
+level, :meth:`classify_failure` decides whose fault it is. If a trivial probe
+exec still works, the container is healthy and the failure is the command's own
+(the agent's). Otherwise, evidence that the sandbox hit its pids / memory / disk
+limit or that its PID 1 died (the agent can kill it) means the agent caused it.
+Only what is left is an infrastructure error: :meth:`run_command` retries it
+once and records a second failure in :attr:`infra_failures`.
 """
 
 from __future__ import annotations
 
 import asyncio
 import io
+import json
 import logging
 import os
+import re
 import shlex
 import tarfile
 import time
@@ -97,6 +107,44 @@ class NetworkPolicy:
         raise ValueError(f"unknown network mode {self.mode!r}")
 
 
+# stderr of the docker CLI itself (not of the command it runs) when an exec fails.
+DOCKER_FAILURE_RE = re.compile(
+    r"Error response from daemon|OCI runtime|Cannot connect to the Docker daemon"
+    r"|is not running|No such container|failed to create (?:shim|task)"
+    r"|resource temporarily unavailable|cannot allocate memory",
+    re.IGNORECASE,
+)
+
+
+def looks_like_docker_failure(exit_code: int, stderr: str) -> bool:
+    """Whether a failed exec *may* have failed at the Docker level. Only a hint:
+    the agent's own command can print anything, so callers confirm with
+    :meth:`LocalDockerSandbox.classify_failure` (a probe exec)."""
+    return exit_code != 0 and bool(DOCKER_FAILURE_RE.search(stderr or ""))
+
+
+@dataclass(frozen=True)
+class LimitEvidence:
+    """Whether the sandbox hit a resource limit or lost its PID 1 (agent-caused)."""
+
+    oom_killed: bool = False
+    container_exited: bool = False
+    pids_at_limit: bool = False
+    memory_near_limit: bool = False
+    disk_full: bool = False
+    detail: str = ""
+
+    @property
+    def hit(self) -> bool:
+        return (
+            self.oom_killed
+            or self.container_exited
+            or self.pids_at_limit
+            or self.memory_near_limit
+            or self.disk_full
+        )
+
+
 async def _docker(
     *args: str, stdin: bytes | None = None, timeout: float = 60.0
 ) -> tuple[int, str, str]:
@@ -145,11 +193,19 @@ def _tar_files(files: dict[str, str | bytes], uid: int, gid: int) -> bytes:
 class LocalDockerSandbox:
     """A per-rollout Docker container implementing ``SandboxInterface``."""
 
-    def __init__(self, container_name: str, uid: int, gid: int):
+    def __init__(
+        self, container_name: str, uid: int, gid: int, limits: SandboxLimits | None = None
+    ):
         self._name = container_name
         self._uid = uid
         self._gid = gid
+        self._limits = limits or SandboxLimits()
         self._closed = False
+        self._stopped = False
+        # Infrastructure failures that survived one retry (see module docstring).
+        self.infra_failures: list[str] = []
+        # Why the last export_tar returned None: "too_big", "timeout" or "failed: ...".
+        self.last_export_error: str | None = None
 
     @property
     def sandbox_id(self) -> str:
@@ -228,7 +284,7 @@ class LocalDockerSandbox:
             # The name may be taken by a half-created container; remove it.
             await _docker("rm", "-f", name, timeout=30)
             raise RuntimeError(f"docker run failed for {name}: {err.strip()}")
-        sandbox = cls(name, uid, gid)
+        sandbox = cls(name, uid, gid, limits)
         try:
             if files:
                 await sandbox.put_files(files)
@@ -264,7 +320,33 @@ class LocalDockerSandbox:
         timeout: int = 60,
         max_output_bytes: int | None = None,
     ) -> SandboxResult:
+        """Run ``command``; a Docker-level failure that is neither the agent's nor
+        a limit hit is retried once, and recorded in :attr:`infra_failures` if
+        it fails again."""
         self._check_open()
+        res = await self._run_command_once(command, workdir, timeout, max_output_bytes)
+        if not looks_like_docker_failure(res.exit_code, res.stderr):
+            return res
+        kind = await self.classify_failure()
+        res.metrics["failure_kind"] = {"healthy": 0.0, "limits": 1.0, "infra": 2.0}[kind]
+        if kind != "infra":
+            return res
+        logger.warning("%s: exec failed at the Docker level, retrying once", self._name)
+        res = await self._run_command_once(command, workdir, timeout, max_output_bytes)
+        if (
+            looks_like_docker_failure(res.exit_code, res.stderr)
+            and await self.classify_failure() == "infra"
+        ):
+            self.infra_failures.append(f"exec: {res.stderr.strip()[:300]}")
+        return res
+
+    async def _run_command_once(
+        self,
+        command: str,
+        workdir: str | None,
+        timeout: int,
+        max_output_bytes: int | None,
+    ) -> SandboxResult:
         cap = max_output_bytes or DEFAULT_MAX_OUTPUT_BYTES
         args = ["exec", "-i", "-w", workdir or WORKDIR, self._name]
         # In-container timeout so the process really dies; -k escalates to SIGKILL.
@@ -367,7 +449,9 @@ class LocalDockerSandbox:
         larger than ``max_bytes``. The archive is untrusted: callers read members
         in memory (regular files only) and never extract it on the host.
         """
+        self.last_export_error = None
         if self._closed:
+            self.last_export_error = "failed: sandbox closed"
             return None
         quoted = " ".join(shlex.quote(p) for p in paths)
         excl = " ".join(f"--exclude={shlex.quote(e)}" for e in exclude or [])
@@ -404,16 +488,111 @@ class LocalDockerSandbox:
                 chunks.append(chunk)
             await proc.wait()
 
+        assert proc.stderr is not None
+        err_task = asyncio.ensure_future(proc.stderr.read(65536))
         try:
             await asyncio.wait_for(read_all(), timeout=timeout)
         except TimeoutError:
             proc.kill()
             await proc.wait()
+            err_task.cancel()
+            self.last_export_error = "timeout"
             return None
         await proc.wait()
-        if too_big or proc.returncode != 0:
+        err = (await err_task).decode(errors="replace")
+        if too_big:
+            self.last_export_error = "too_big"
+            return None
+        if proc.returncode != 0:
+            self.last_export_error = f"failed: {err.strip()[:300]}"
             return None
         return b"".join(chunks)
+
+    # --- failure classification (Phase 3 infra errors) ---------------------------
+    async def probe(self, timeout: float = 20.0) -> bool:
+        """A trivial exec: True if the container can still run a new process."""
+        if self._closed:
+            return False
+        try:
+            code, _, _ = await _docker("exec", self._name, "true", timeout=timeout)
+        except TimeoutError:
+            return False
+        return code == 0
+
+    async def limit_evidence(self) -> LimitEvidence:
+        """Host-side evidence (``docker inspect`` / ``docker stats``, plus cgroup
+        and ``df`` if an exec still works) that the sandbox hit a limit."""
+        details: list[str] = []
+        oom = exited = pids_hit = mem_hit = disk_hit = False
+        try:
+            code, out, _ = await _docker(
+                "inspect", "--format", "{{json .State}}", self._name, timeout=30
+            )
+            if code == 0:
+                state = json.loads(out)
+                oom = bool(state.get("OOMKilled"))
+                exited = not state.get("Running", False) and not self._stopped
+                details.append(f"state={state.get('Status')} exit={state.get('ExitCode')}")
+        except (TimeoutError, ValueError) as e:
+            details.append(f"inspect failed: {e}")
+        try:
+            code, out, _ = await _docker(
+                "stats", "--no-stream", "--format", "{{.PIDs}} {{.MemPerc}}", self._name,
+                timeout=30,
+            )  # fmt: skip
+            if code == 0 and out.split():
+                pids_s, mem_s = [*out.split(), "0%"][:2]
+                pids = int(pids_s) if pids_s.isdigit() else 0
+                mem = float(mem_s.rstrip("%") or 0)
+                pids_hit = pids >= 0.9 * self._limits.pids
+                mem_hit = mem >= 90.0
+                details.append(f"pids={pids} mem={mem}%")
+        except TimeoutError:
+            details.append("stats timed out")
+        try:
+            script = (
+                "cat /sys/fs/cgroup/pids.events /sys/fs/cgroup/memory.events 2>/dev/null; "
+                "df -P /workspace /tmp /warehouse 2>/dev/null | tail -n +2"
+            )
+            code, out, _ = await _docker("exec", self._name, "sh", "-c", script, timeout=20)
+            if code == 0:
+                for line in out.splitlines():
+                    parts = line.split()
+                    if len(parts) == 2 and parts[1].isdigit() and int(parts[1]) > 0:
+                        if parts[0] == "max":  # pids.events: fork refused at the limit
+                            pids_hit = True
+                        if parts[0] in ("oom", "oom_kill"):
+                            oom = True
+                    if (
+                        len(parts) >= 5
+                        and parts[4].endswith("%")
+                        and int(parts[4].rstrip("%") or 0) >= 95
+                    ):
+                        disk_hit = True
+                        details.append(f"disk {parts[5] if len(parts) > 5 else ''} full")
+        except TimeoutError:
+            pass
+        return LimitEvidence(
+            oom_killed=oom,
+            container_exited=exited,
+            pids_at_limit=pids_hit,
+            memory_near_limit=mem_hit,
+            disk_full=disk_hit,
+            detail="; ".join(details),
+        )
+
+    async def classify_failure(self) -> str:
+        """Whose fault is a failed exec: ``"healthy"`` (the container still runs
+        new processes, so the failure was the command's own), ``"limits"`` (the
+        sandbox hit a limit or its PID 1 died: agent-caused) or ``"infra"``."""
+        if await self.probe():
+            return "healthy"
+        ev = await self.limit_evidence()
+        if ev.hit:
+            logger.info("%s: limit evidence: %s", self._name, ev)
+            return "limits"
+        logger.warning("%s: Docker-level failure without limit evidence (%s)", self._name, ev)
+        return "infra"
 
     async def memory_peak_bytes(self) -> int | None:
         """Peak memory of the container's cgroup (cgroup v2 ``memory.peak``)."""
@@ -429,6 +608,7 @@ class LocalDockerSandbox:
         """Kill every process in the sandbox (the container stays until cleanup)."""
         if self._closed:
             return
+        self._stopped = True
         await _docker("kill", self._name, timeout=30)
 
     async def cleanup(self) -> None:
