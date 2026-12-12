@@ -1,0 +1,11 @@
+models:
+- name: completed_sales
+  description: Each record represents one region that appears in orders.
+  columns:
+  - name: region
+    description: Sales region.
+  - name: completed_orders
+    description: Number of orders of the region whose status is 'completed'.
+  - name: completed_amount
+    description: Sum of amount over the region's completed orders, rounded to 2 decimal places; 0 if the
+      region has no completed order.

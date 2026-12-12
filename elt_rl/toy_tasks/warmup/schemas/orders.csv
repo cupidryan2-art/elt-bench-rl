@@ -1,0 +1,5 @@
+column_name,column_description
+order_id,Unique id of the order
+region,Sales region of the order
+status,"Order status: completed, cancelled or pending"
+amount,Order amount in dollars

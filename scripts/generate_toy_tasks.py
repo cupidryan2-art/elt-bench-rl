@@ -1,4 +1,8 @@
-"""Generate the three synthetic toy tasks in ELT-Bench bundle format.
+"""Generate the synthetic toy tasks in ELT-Bench bundle format.
+
+Tasks: ``bookstore``, ``weather_stations``, ``support_tickets`` (Phase 1) and
+``warmup`` (Phase 3: one CSV source, one filtered count + sum model, so a weak
+model can earn partial or full credit in the first RL steps).
 
 Writes, for each task under ``elt_rl/toy_tasks/<task>/``:
 
@@ -649,10 +653,79 @@ def support_tickets() -> None:
     )
 
 
+# ---------------------------------------------------------------------------
+# Task 4 (Phase 3): warmup (one csv, one model)
+# ---------------------------------------------------------------------------
+
+
+def warmup() -> None:
+    rng = random.Random(44)
+    d = ROOT / "warmup" / "source_data"
+    regions = ["North", "South", "East", "West"]
+    statuses = ["completed", "completed", "completed", "cancelled", "pending"]
+    orders = []
+    for i in range(1, 21):
+        region = regions[(i - 1) % 4]  # every region appears 5 times
+        status = statuses[rng.randrange(len(statuses))]
+        if i <= 4:
+            status = "completed"  # every region has at least one completed order
+        orders.append([f"O{i:03d}", region, status, round(rng.uniform(5, 120), 2)])
+    write_csv(d / "orders.csv", ["order_id", "region", "status", "amount"], orders)
+
+    schemas = {
+        "orders": [
+            ("order_id", "Unique id of the order"),
+            ("region", "Sales region of the order"),
+            ("status", "Order status: completed, cancelled or pending"),
+            ("amount", "Order amount in dollars"),
+        ],
+    }
+    data_model = {
+        "models": [
+            model(
+                "completed_sales",
+                "Each record represents one region that appears in orders.",
+                [
+                    ("region", "Sales region."),
+                    (
+                        "completed_orders",
+                        "Number of orders of the region whose status is 'completed'.",
+                    ),
+                    (
+                        "completed_amount",
+                        "Sum of amount over the region's completed orders, rounded to 2 "
+                        "decimal places; 0 if the region has no completed order.",
+                    ),
+                ],
+            ),
+        ]
+    }
+    gold = {
+        "completed_sales": """
+            select
+                region,
+                count(*) filter (where status = 'completed') as completed_orders,
+                round(coalesce(sum(amount) filter (where status = 'completed'), 0), 2)
+                    as completed_amount
+            from raw.orders
+            group by region
+        """,
+    }
+    write_task(
+        "warmup",
+        [("orders", "csv")],
+        schemas,
+        data_model,
+        gold,
+        {"wrong_model": {"model": "completed_sales", "column": "completed_amount"}},
+    )
+
+
 def main() -> None:
     bookstore()
     weather_stations()
     support_tickets()
+    warmup()
     print(f"wrote toy tasks under {ROOT}")
 
 

@@ -1,0 +1,3 @@
+streams:
+- source: orders
+  sync_mode: overwrite

@@ -1,0 +1,3 @@
+wrong_model:
+  model: completed_sales
+  column: completed_amount

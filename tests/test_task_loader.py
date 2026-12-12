@@ -5,14 +5,23 @@ import pytest
 from elt_rl.tasks import load_official_task, load_task, load_toy_task, toy_task_names
 from tests.conftest import OFFICIAL_REPO
 
-TOY = ["bookstore", "support_tickets", "weather_stations"]
+TOY = ["bookstore", "support_tickets", "warmup", "weather_stations"]
+PHASE1_TOY = ["bookstore", "support_tickets", "weather_stations"]
 
 
 def test_toy_task_names():
     assert toy_task_names() == TOY
 
 
-@pytest.mark.parametrize("name", TOY)
+def test_warmup_task_shape():
+    """Phase 3 warm-up: deliberately small (1-2 csv sources, one model, no ref)."""
+    t = load_toy_task("warmup")
+    assert 1 <= len(t.source_tables) <= 2 and all(s.format == "csv" for s in t.source_tables)
+    assert t.model_names == ["completed_sales"]
+    assert (t.private_dir / "ground_truth" / "completed_sales.csv").is_file()
+
+
+@pytest.mark.parametrize("name", PHASE1_TOY)
 def test_toy_task_shape(name):
     t = load_toy_task(name)
     assert t.kind == "toy"

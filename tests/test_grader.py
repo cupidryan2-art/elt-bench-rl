@@ -27,6 +27,7 @@ def build(adapter, task, rid, models=True, mutate=None):
             "ticket_facts",
             "agent_performance",
             "team_summary",
+            "completed_sales",
         ]
         for m in [m for m in order if m in task.model_names]:
             sql = (task.private_dir / "gold" / "models" / f"{m}.sql").read_text()

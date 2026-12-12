@@ -26,9 +26,11 @@ def test_dataset_builder_batches():
     ds, test = asyncio.run(
         ELTDatasetBuilder(model_name="m", batch_size=2, group_size=3, n_epochs=2)()
     )
-    assert test is None and len(ds) == 3
+    n_tasks = len(toy_task_names())
+    assert test is None and len(ds) == n_tasks  # 2 epochs x n_tasks groups / batch_size 2
     builders = [b for i in range(len(ds)) for b in ds.get_batch(i)]
-    assert len(builders) == 6 and all(b.group_size == 3 for b in builders)
+    assert len(builders) == 2 * n_tasks and all(b.group_size == 3 for b in builders)
+    assert [b.batch_index for b in ds.get_batch(1)] == [1, 1]
 
 
 def test_rollout_config_is_sequential_with_limits():
