@@ -1,0 +1,33 @@
+# USD per 1M tokens, copied from https://tinker-docs.thinkingmachines.ai/tinker/models.json
+# (the machine-readable Models & Pricing table) on 2026-12-13. Used by elt_rl/budget.py for
+# the pre-run budget guard; a model missing here is refused (unknown price).
+# Free tier note on that page: 64K context, rate limited, "Prepaid accounts must have a
+# positive balance to use the free tier". Checkpoint storage is free up to 100 GB or 100
+# checkpoints per organization (administration/checkpoint-storage-pricing).
+source: https://tinker-docs.thinkingmachines.ai/tinker/models.json
+retrieved: "2026-12-13"
+models:
+  thinkingmachines/Inkling-2-Mini:peft:65536:free:
+    free: true
+    context: 65536
+    renderer: tml_v0
+    prefill: 0.0
+    cached_prefill: 0.0
+    sample: 0.0
+    train: 0.0
+  thinkingmachines/Inkling-2-Mini:
+    free: false
+    context: 65536
+    renderer: tml_v0
+    prefill: 0.15
+    cached_prefill: 0.015
+    sample: 0.50
+    train: 0.75
+  Qwen/Qwen3.5-4B:
+    free: false
+    context: 65536
+    renderer: qwen3_5
+    prefill: 0.10
+    cached_prefill: 0.02
+    sample: 0.50
+    train: 0.737

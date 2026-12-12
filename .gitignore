@@ -12,6 +12,9 @@ dist/
 .venv/
 spikes/**/.venv
 
+# run outputs (Phase 3: logs, transcripts, checkpoints metadata)
+runs/
+
 # references and data
 refs/
 data/

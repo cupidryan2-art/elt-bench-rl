@@ -1,7 +1,7 @@
 SANDBOX_IMAGE ?= elt-rl-sandbox:0.1
 UV ?= uv
 
-.PHONY: setup lint format test integration sandbox-image ground-truth clean-sandboxes
+.PHONY: setup lint format test integration tinker-test sandbox-image ground-truth clean-sandboxes
 
 setup:
 	$(UV) sync
@@ -19,6 +19,10 @@ test:
 
 integration: sandbox-image
 	$(UV) run pytest -q -m integration
+
+# Live Tinker checks (free tier); needs TINKER_API_KEY in .env, skipped without it.
+tinker-test:
+	$(UV) run pytest -q -m tinker
 
 sandbox-image:
 	docker build -q -t $(SANDBOX_IMAGE) elt_rl/sandbox

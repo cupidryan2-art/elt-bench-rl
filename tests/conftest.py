@@ -35,10 +35,23 @@ def _docker_ready() -> str | None:
     return None
 
 
+def _tinker_key_missing() -> str | None:
+    from elt_rl.tinker_setup import load_api_key
+
+    return None if load_api_key() else "TINKER_API_KEY not set (env or .env)"
+
+
 def pytest_collection_modifyitems(config, items):
     reason = None
     checked = False
+    tinker_reason: str | None = None
+    tinker_checked = False
     for item in items:
+        if "tinker" in item.keywords:
+            if not tinker_checked:
+                tinker_reason, tinker_checked = _tinker_key_missing(), True
+            if tinker_reason:
+                item.add_marker(pytest.mark.skip(reason=tinker_reason))
         if "integration" in item.keywords:
             if not checked:
                 reason, checked = _docker_ready(), True

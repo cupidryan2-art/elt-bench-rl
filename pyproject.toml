@@ -35,8 +35,11 @@ packages = ["elt_rl"]
 testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
-markers = ["integration: needs Docker and the sandbox image (make sandbox-image)"]
-addopts = "-m 'not integration'"
+markers = [
+    "integration: needs Docker and the sandbox image (make sandbox-image)",
+    "tinker: calls the Tinker service; needs TINKER_API_KEY (env or .env), skipped without it",
+]
+addopts = "-m 'not integration and not tinker'"
 timeout = 600
 
 [tool.ruff]
