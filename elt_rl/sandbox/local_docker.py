@@ -2,16 +2,22 @@
 
 One container per rollout:
 
-* ``--network none``; CPU / memory / pids limits; all capabilities dropped;
-  ``no-new-privileges``; read-only root filesystem.
-* ``/workspace`` is a size-limited tmpfs private to the container; the task's
-  agent-visible files are copied in with ``tar`` at start (never a bind mount
-  of the task folder, so ``_private/`` and ``source_data/`` cannot leak).
-* The only bind mounts are the ones the destination adapter asks for
-  (DuckDB: the rollout's own database folder at ``/warehouse``).
-* Commands run as the host user's uid/gid with an in-container ``timeout``;
+* ``--network none`` (local mode; see :class:`NetworkPolicy`); CPU / memory /
+  pids limits; all capabilities dropped; ``no-new-privileges``; read-only root
+  filesystem.
+* Writable space is only size-limited tmpfs inside the container:
+  ``/workspace`` (task files, copied in with ``tar``; never a bind mount of the
+  task folder, so ``_private/`` and ``source_data/`` cannot leak), ``/tmp`` and
+  ``/warehouse`` (the agent-writable warehouse state, e.g. DuckDB models db).
+  Nothing the agent writes can land on the host disk.
+* The only bind mounts are the ones the destination adapter asks for, and they
+  must be read-only (DuckDB: the rollout's raw database folder).
+* Commands run as the host user's uid/gid with an in-container ``timeout``
+  (``-k`` escalates to SIGKILL; the whole process group is signalled);
   stdout/stderr are capped while streaming.
 
+Freezing (:meth:`suspend`, then :meth:`export_tar`, then :meth:`stop`): SIGSTOP
+every sandbox process, copy out what the grader needs, then kill the container.
 ``cleanup()`` force-removes the container and is idempotent.
 """
 
@@ -24,7 +30,7 @@ import os
 import shlex
 import tarfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from tinker_cookbook.sandbox.sandbox_interface import SandboxResult, SandboxTerminatedError
 
@@ -39,13 +45,56 @@ WORKDIR = "/workspace"
 DEFAULT_MAX_OUTPUT_BYTES = 128 * 1024
 
 
+# Phase 2 D3: max(512 MiB, 2 x measured peak of a gold rollout); see docs/design_notes.md.
+DEFAULT_MEMORY = "512m"
+MAX_EXPORT_BYTES = 300 * 1024 * 1024
+
+
 @dataclass(frozen=True)
 class SandboxLimits:
     cpus: float = 1.0
-    memory: str = "1g"
+    memory: str = DEFAULT_MEMORY
     pids: int = 256
-    workspace_size: str = "256m"
-    tmp_size: str = "128m"
+    # The tmpfs sizes add up to less than ``memory`` (tmpfs pages are charged to
+    # the container's memory cgroup), so filling them hits ENOSPC, not the OOM killer.
+    workspace_size: str = "128m"
+    tmp_size: str = "64m"
+    state_size: str = "192m"
+
+
+# Domains that must never be reachable from a credentialed-mode sandbox: the
+# official ELT-Bench ground truth is a public Hugging Face dataset.
+EGRESS_DENYLIST = ("huggingface.co", "hf.co", "cdn-lfs.huggingface.co", "cdn-lfs.hf.co")
+
+
+@dataclass(frozen=True)
+class NetworkPolicy:
+    """Sandbox network access.
+
+    ``mode="none"`` (local, credential-free mode): no network interface at all.
+    ``mode="allowlist"`` (credentialed mode, Phase 4): egress only to
+    ``allow_hosts`` (the warehouse host, e.g. ``<account>.snowflakecomputing.com``),
+    enforced by an egress proxy / firewall outside the sandbox; everything in
+    :data:`EGRESS_DENYLIST` stays blocked even if listed. Not implemented yet.
+    """
+
+    mode: str = "none"
+    allow_hosts: tuple[str, ...] = field(default_factory=tuple)
+
+    def docker_args(self) -> list[str]:
+        if self.mode == "none":
+            if self.allow_hosts:
+                raise ValueError("allow_hosts needs mode='allowlist'")
+            return ["--network", "none"]
+        if self.mode == "allowlist":
+            bad = [h for h in self.allow_hosts if any(h.endswith(d) for d in EGRESS_DENYLIST)]
+            if bad:
+                raise ValueError(f"egress to {bad} is never allowed (public ground truth)")
+            raise NotImplementedError(
+                "credentialed-mode egress allowlist is Phase 4: run the sandbox on an "
+                "internal network whose only route out is a proxy allowing allow_hosts"
+            )
+        raise ValueError(f"unknown network mode {self.mode!r}")
 
 
 async def _docker(
@@ -115,9 +164,18 @@ class LocalDockerSandbox:
         mounts: list[Mount] | None = None,
         files: dict[str, str | bytes] | None = None,
         limits: SandboxLimits | None = None,
+        network: NetworkPolicy | None = None,
+        state_dir: str | None = None,
+        state_files: dict[str, bytes] | None = None,
         startup_timeout: float = 60.0,
     ) -> LocalDockerSandbox:
+        """Start the container. ``state_dir`` (e.g. ``/warehouse``) becomes a
+        size-limited tmpfs pre-filled with ``state_files``."""
         limits = limits or SandboxLimits()
+        network = network or NetworkPolicy()
+        for m in mounts or []:
+            if not m.read_only:
+                raise ValueError(f"writable host mount refused: {m.host_path}")
         uid, gid = os.getuid(), os.getgid()
         name = f"elt-sbx-{rollout_id}".replace("_", "-")
         args = [
@@ -129,8 +187,7 @@ class LocalDockerSandbox:
             f"{LABEL}=1",
             "--label",
             f"elt-rl.rollout={rollout_id}",
-            "--network",
-            "none",
+            *network.docker_args(),
             "--cpus",
             str(limits.cpus),
             "--memory",
@@ -155,11 +212,16 @@ class LocalDockerSandbox:
             "--workdir",
             WORKDIR,
         ]
+        if state_dir:
+            args += [
+                "--tmpfs",
+                f"{state_dir}:rw,exec,size={limits.state_size},uid={uid},gid={gid},mode=0755",
+            ]
         for m in mounts or []:
-            spec = f"type=bind,source={m.host_path},target={m.container_path}"
-            if m.read_only:
-                spec += ",readonly"
-            args += ["--mount", spec]
+            args += [
+                "--mount",
+                f"type=bind,source={m.host_path},target={m.container_path},readonly",
+            ]
         args += [image, "sleep", "infinity"]
         code, _out, err = await _docker(*args, timeout=startup_timeout)
         if code != 0:
@@ -170,13 +232,18 @@ class LocalDockerSandbox:
         try:
             if files:
                 await sandbox.put_files(files)
+            if state_dir and state_files:
+                await sandbox.put_files(state_files, dest=state_dir)
         except BaseException:
             await sandbox.cleanup()
             raise
         return sandbox
 
     async def put_files(self, files: dict[str, str | bytes], dest: str = WORKDIR) -> None:
-        data = _tar_files(files, self._uid, self._gid)
+        await self.put_tar(_tar_files(files, self._uid, self._gid), dest)
+
+    async def put_tar(self, data: bytes, dest: str = WORKDIR) -> None:
+        """Extract a tar archive *inside* the sandbox (never on the host)."""
         code, _, err = await _docker(
             "exec", "-i", self._name, "tar", "-x", "-C", dest, stdin=data, timeout=60
         )
@@ -272,8 +339,94 @@ class LocalDockerSandbox:
             return SandboxResult(stdout="", stderr="write timed out", exit_code=124)
         return SandboxResult(stdout=out, stderr=err, exit_code=code)
 
+    async def suspend(self) -> bool:
+        """SIGSTOP every process of the sandbox user (except PID 1) so nothing can
+        change state any more; files stay readable for :meth:`export_tar`.
+        Returns False if the signal could not be sent (e.g. pids exhausted)."""
+        if self._closed:
+            return False
+        try:
+            code, _, _ = await _docker(
+                "exec", self._name, "sh", "-c", "kill -STOP -1 2>/dev/null; exit 0", timeout=30
+            )
+        except TimeoutError:
+            return False
+        return code == 0
+
+    async def export_tar(
+        self,
+        paths: list[str],
+        cwd: str,
+        exclude: list[str] | None = None,
+        max_bytes: int = MAX_EXPORT_BYTES,
+        timeout: float = 120.0,
+    ) -> bytes | None:
+        """``tar -c`` of ``paths`` (relative to ``cwd``) from inside the sandbox.
+
+        Missing paths are skipped. Returns None if tar fails or the archive is
+        larger than ``max_bytes``. The archive is untrusted: callers read members
+        in memory (regular files only) and never extract it on the host.
+        """
+        if self._closed:
+            return None
+        quoted = " ".join(shlex.quote(p) for p in paths)
+        excl = " ".join(f"--exclude={shlex.quote(e)}" for e in exclude or [])
+        script = "\n".join(
+            [
+                f"cd {shlex.quote(cwd)} || exit 3",
+                "set --",
+                f"for p in {quoted}; do",
+                '  if [ -e "$p" ] || [ -L "$p" ]; then set -- "$@" "$p"; fi',
+                "done",
+                'if [ "$#" -eq 0 ]; then exec tar -c -T /dev/null; fi',
+                f'exec tar -c --one-file-system {excl} -- "$@"',
+            ]
+        )
+        proc = await asyncio.create_subprocess_exec(
+            "docker", "exec", self._name, "sh", "-c", script,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )  # fmt: skip
+        assert proc.stdout is not None
+        chunks: list[bytes] = []
+        size = 0
+        too_big = False
+
+        async def read_all() -> None:
+            nonlocal size, too_big
+            while chunk := await proc.stdout.read(1 << 20):
+                size += len(chunk)
+                if size > max_bytes:
+                    too_big = True
+                    proc.kill()
+                    return
+                chunks.append(chunk)
+            await proc.wait()
+
+        try:
+            await asyncio.wait_for(read_all(), timeout=timeout)
+        except TimeoutError:
+            proc.kill()
+            await proc.wait()
+            return None
+        await proc.wait()
+        if too_big or proc.returncode != 0:
+            return None
+        return b"".join(chunks)
+
+    async def memory_peak_bytes(self) -> int | None:
+        """Peak memory of the container's cgroup (cgroup v2 ``memory.peak``)."""
+        try:
+            code, out, _ = await _docker(
+                "exec", self._name, "cat", "/sys/fs/cgroup/memory.peak", timeout=30
+            )
+        except TimeoutError:
+            return None
+        return int(out.strip()) if code == 0 and out.strip().isdigit() else None
+
     async def stop(self) -> None:
-        """Kill every process in the sandbox (the container stays for inspection)."""
+        """Kill every process in the sandbox (the container stays until cleanup)."""
         if self._closed:
             return
         await _docker("kill", self._name, timeout=30)
@@ -304,3 +457,28 @@ async def image_exists(image: str = DEFAULT_IMAGE) -> bool:
     except (FileNotFoundError, TimeoutError):
         return False
     return code == 0
+
+
+def read_tar_members(data: bytes | None, names: list[str] | None = None) -> dict[str, bytes]:
+    """Regular-file members of an (untrusted) tar archive, read in memory.
+
+    Symlinks, devices, absolute and ``..`` paths are ignored; ``names`` filters
+    by exact member name (``./`` prefix stripped).
+    """
+    out: dict[str, bytes] = {}
+    if not data:
+        return out
+    try:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as tar:
+            for m in tar:
+                name = m.name.removeprefix("./")
+                if not m.isreg() or name.startswith("/") or ".." in name.split("/"):
+                    continue
+                if names is not None and name not in names:
+                    continue
+                f = tar.extractfile(m)
+                if f is not None:
+                    out[name] = f.read()
+    except tarfile.TarError:
+        return {}
+    return out

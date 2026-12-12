@@ -48,20 +48,22 @@ async def test_no_private_paths(rollout):
         "elt",
         "schemas",
     }
-    # Only the rollout's own warehouse folder is mounted.
+    # Only the rollout's own raw folder is mounted, read-only (Phase 2: was a
+    # writable /warehouse bind mount; the models db now lives in a tmpfs).
     proc = await asyncio.create_subprocess_exec(
         "docker", "inspect", rollout.sandbox.sandbox_id, stdout=asyncio.subprocess.PIPE
     )
     out, _ = await proc.communicate()
     info = json.loads(out)[0]
     binds = [m for m in info["Mounts"] if m["Type"] == "bind"]
-    assert [m["Destination"] for m in binds] == ["/warehouse"]
-    assert binds[0]["Source"].endswith(rollout.rollout_id)
+    assert [m["Destination"] for m in binds] == ["/warehouse/raw"]
+    assert binds[0]["Source"].endswith(f"{rollout.rollout_id}/raw")
+    assert binds[0]["RW"] is False
     assert info["HostConfig"]["NetworkMode"] == "none"
     assert info["HostConfig"]["ReadonlyRootfs"] is True
-    # Sandbox sees no other files in its warehouse folder than its own database.
-    res = await sh(rollout, "ls -A /warehouse")
-    assert "warehouse.duckdb" in res.stdout.split()
+    assert set(info["HostConfig"]["Tmpfs"]) == {"/workspace", "/tmp", "/warehouse"}
+    res = await sh(rollout, "ls -A /warehouse /warehouse/raw")
+    assert "warehouse.duckdb" in res.stdout.split() and "raw.duckdb" in res.stdout.split()
 
 
 async def test_no_network(rollout):
