@@ -1,0 +1,49 @@
+[project]
+name = "elt-rl"
+version = "0.1.0"
+description = "Tinker RLVR recipe for ELT-Bench built on tinker-cookbook"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    # Pinned to the SHA recorded in docs/phase0_recon.md.
+    "tinker-cookbook @ git+https://github.com/thinking-machines-lab/tinker-cookbook@024e8db6d4097fe8a44d1ed1418b82d070671769",
+    # Must match the DuckDB version inside the sandbox image (sandbox/Dockerfile):
+    # host (loader, grader) and sandbox (dbt, CLI) open the same database file.
+    "duckdb==2.0.1",
+    "pyyaml>=6.0",
+    "sqlglot>=26.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+    "pytest-timeout>=2.0",
+    "ruff>=0.6",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.metadata]
+allow-direct-references = true
+
+[tool.hatch.build.targets.wheel]
+packages = ["elt_rl"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = ["integration: needs Docker and the sandbox image (make sandbox-image)"]
+addopts = "-m 'not integration'"
+timeout = 600
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+extend-exclude = ["refs", "spikes"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]
+ignore = ["RUF001", "RUF002", "RUF003"]
