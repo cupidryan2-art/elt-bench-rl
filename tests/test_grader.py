@@ -70,11 +70,13 @@ def test_extra_row_fails_model(adapter):
     assert 0 < r.reward < 1
 
 
-def test_agent_deleting_warehouse_scores_zero(adapter, tmp_path):
+def test_agent_deleting_warehouse_keeps_only_el(adapter, tmp_path):
     from pathlib import Path
 
     task = load_toy_task("bookstore")
     ns = build(adapter, task, "del")
     Path(ns.database).unlink()
     r = grade(adapter, ns, task)
-    assert r.reward == 0.0 and r.metrics["warehouse_missing"] == 1.0
+    # Phase 2: deleting the models database loses every model, but the raw zone is
+    # a separate read-only file, so the EL credit stays (was 0.0 in Phase 1).
+    assert abs(r.reward - 0.3) < 1e-9 and r.metrics["warehouse_missing"] == 1.0

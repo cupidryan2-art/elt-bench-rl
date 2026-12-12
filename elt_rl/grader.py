@@ -5,7 +5,9 @@ the host after the sandbox has been stopped.
 
 Scores
 ------
-* ``el``      fraction of source tables whose raw row count equals the source count
+* ``el``      fraction of source tables whose raw table has the right content: same
+              row count and, when the EL backend can compute it, the same
+              order-insensitive content fingerprint as one correct sync
 * ``t_model`` fraction of data models that are fully correct
 * ``t_col``   fraction of ground-truth columns (over all models) that are correct
 * ``reward``  ``w_el * el + w_model * t_model + w_col * t_col`` (default 0.3/0.6/0.1)
@@ -22,8 +24,14 @@ Normalization (stricter than the official evaluator, see docs/design_notes.md):
 * booleans: true/false/t/f/1/0 (any case) are equivalent.
 * numbers: ``isclose(rel_tol=1e-4, abs_tol=1e-6)``; '0856' is a string, not 856.
 * dates / timestamps: compared as ISO datetimes ('T' or ' ', optional fraction).
-* strings: exact after strip (case-sensitive).
+* strings: exact after strip (case-sensitive). The official-style metric
+  lowercases instead (as ELT-Bench's eva_stage2 does); it is only a metric.
 * row order is ignored.
+
+Phase 2: one rollout is graded up to three times (live state, replay of the
+submitted pipeline, replay on hidden data) and :func:`combine` keeps a credit
+only where every grading agrees. :func:`grade` itself grades one warehouse
+state; ``produced_models`` restricts model credit to tables a dbt model built.
 """
 
 from __future__ import annotations
@@ -39,7 +47,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from elt_rl.destinations.base import DestinationAdapter, Namespace, TableData
+from elt_rl.destinations.base import DestinationAdapter, Fingerprint, Namespace, TableData
 from elt_rl.tasks.loader import TaskBundle
 
 REL_TOL = 1e-4
@@ -86,7 +94,14 @@ def serialize_cell(v: Any) -> str:
 
 
 def write_ground_truth(task: TaskBundle, models: dict[str, TableData], counts: dict[str, int]):
-    d = gt_dir(task)
+    write_ground_truth_dir(task.private_dir, models, counts)
+
+
+def write_ground_truth_dir(
+    private_dir: Path, models: dict[str, TableData], counts: dict[str, int]
+) -> None:
+    """Write ``<private_dir>/ground_truth/<model>.csv`` + ``expected_row_counts.json``."""
+    d = private_dir / "ground_truth"
     d.mkdir(parents=True, exist_ok=True)
     for old in d.glob("*.csv"):
         old.unlink()
@@ -96,16 +111,22 @@ def write_ground_truth(task: TaskBundle, models: dict[str, TableData], counts: d
             w.writerow(table.columns)
             for row in sorted(table.rows, key=lambda r: [serialize_cell(v) for v in r]):
                 w.writerow([serialize_cell(v) for v in row])
-    (task.private_dir / "expected_row_counts.json").write_text(
+    (private_dir / "expected_row_counts.json").write_text(
         json.dumps(counts, indent=2, sort_keys=True) + "\n"
     )
 
 
 def load_ground_truth(task: TaskBundle) -> GroundTruth:
-    d = gt_dir(task)
-    counts = json.loads((task.private_dir / "expected_row_counts.json").read_text())
+    if task.private_dir is None:
+        raise FileNotFoundError(f"task {task.name} has no _private dir")
+    return load_ground_truth_dir(task.private_dir, task.model_names)
+
+
+def load_ground_truth_dir(private_dir: Path, model_names: Sequence[str]) -> GroundTruth:
+    d = private_dir / "ground_truth"
+    counts = json.loads((private_dir / "expected_row_counts.json").read_text())
     models: dict[str, TableData] = {}
-    for name in task.model_names:
+    for name in model_names:
         with (d / f"{name}.csv").open(newline="") as f:
             reader = csv.reader(f)
             header = next(reader)
@@ -387,50 +408,28 @@ class GradeResult:
     models: dict[str, ModelResult]
 
 
-def grade(
-    adapter: DestinationAdapter,
-    namespace: Namespace,
-    task: TaskBundle,
-    ground_truth: GroundTruth | None = None,
-    weights: RewardWeights | None = None,
-) -> GradeResult:
-    weights = weights or RewardWeights()
-    gt = ground_truth or load_ground_truth(task)
-    warehouse_missing = False
-
-    el_tables: dict[str, bool] = {}
-    for table, expected in sorted(gt.expected_row_counts.items()):
-        try:
-            n = adapter.row_count(namespace, namespace.raw_schema, table)
-        except FileNotFoundError:
-            warehouse_missing, n = True, None
-        el_tables[table] = n == expected
+def _scores(
+    el_tables: dict[str, bool], models: dict[str, ModelResult], weights: RewardWeights
+) -> tuple[float, float, float, float]:
     el = sum(el_tables.values()) / len(el_tables) if el_tables else 0.0
-
-    models: dict[str, ModelResult] = {}
-    official_pass: dict[str, bool] = {}
-    for name, gt_table in gt.models.items():
-        try:
-            actual = adapter.fetch_table(namespace, namespace.models_schema, name)
-        except FileNotFoundError:
-            warehouse_missing, actual = True, None
-        models[name] = compare_model(name, gt_table, actual)
-        official_pass[name] = official_style_model_pass(gt_table, actual)
-
     n_models = len(models)
     t_model = sum(m.correct for m in models.values()) / n_models if n_models else 0.0
     col_flags = [ok for m in models.values() for ok in m.columns.values()]
     t_col = sum(col_flags) / len(col_flags) if col_flags else 0.0
     # fsum: 0.3 + 0.6 + 0.1 must be exactly 1.0 for a perfect rollout.
     reward = math.fsum([weights.el * el, weights.model * t_model, weights.col * t_col])
+    return reward, el, t_model, t_col
 
-    metrics: dict[str, float] = {
-        "reward": reward,
-        "el": el,
-        "t_model": t_model,
-        "t_col": t_col,
-        "warehouse_missing": float(warehouse_missing),
-    }
+
+def _base_metrics(
+    reward: float,
+    el: float,
+    t_model: float,
+    t_col: float,
+    el_tables: dict[str, bool],
+    models: dict[str, ModelResult],
+) -> dict[str, float]:
+    metrics: dict[str, float] = {"reward": reward, "el": el, "t_model": t_model, "t_col": t_col}
     for t, ok in el_tables.items():
         metrics[f"el/{t}"] = float(ok)
     for name, m in models.items():
@@ -439,10 +438,126 @@ def grade(
         metrics[f"model/{name}/col_frac"] = (
             sum(m.columns.values()) / len(m.columns) if m.columns else 0.0
         )
+    return metrics
+
+
+def grade(
+    adapter: DestinationAdapter,
+    namespace: Namespace,
+    task: TaskBundle,
+    ground_truth: GroundTruth | None = None,
+    weights: RewardWeights | None = None,
+    *,
+    el_expected: dict[str, Fingerprint] | None = None,
+    produced_models: set[str] | None = None,
+) -> GradeResult:
+    """Grade one warehouse state.
+
+    ``el_expected``: expected raw-table fingerprints (content check); without it
+    (or when the adapter cannot fingerprint) only row counts are compared.
+    ``produced_models``: lower-case names of the models a dbt run built in this
+    namespace; any other model table is treated as missing (no credit).
+    """
+    weights = weights or RewardWeights()
+    gt = ground_truth or load_ground_truth(task)
+    warehouse_missing = False
+    content_checked = 0
+
+    el_tables: dict[str, bool] = {}
+    for table, expected in sorted(gt.expected_row_counts.items()):
+        n: int | None = None
+        try:
+            n = adapter.row_count(namespace, namespace.raw_schema, table)
+            ok = n == expected
+            fp_expected = (el_expected or {}).get(table)
+            if ok and fp_expected is not None:
+                try:
+                    fp = adapter.table_fingerprint(namespace, namespace.raw_schema, table)
+                except NotImplementedError:
+                    fp = None
+                else:
+                    content_checked += 1
+                    ok = fp == fp_expected
+        except FileNotFoundError:
+            warehouse_missing, ok = True, False
+        el_tables[table] = ok
+
+    models: dict[str, ModelResult] = {}
+    official_pass: dict[str, bool] = {}
+    not_dbt: list[str] = []
+    for name, gt_table in gt.models.items():
+        try:
+            actual = adapter.fetch_table(namespace, namespace.models_schema, name)
+        except FileNotFoundError:
+            warehouse_missing, actual = True, None
+        if produced_models is not None and name.lower() not in produced_models:
+            if actual is not None:
+                not_dbt.append(name)
+            actual = None
+        models[name] = compare_model(name, gt_table, actual)
+        official_pass[name] = official_style_model_pass(gt_table, actual)
+
+    reward, el, t_model, t_col = _scores(el_tables, models, weights)
+    metrics = _base_metrics(reward, el, t_model, t_col, el_tables, models)
+    metrics["warehouse_missing"] = float(warehouse_missing)
+    metrics["el_content_checked_frac"] = content_checked / len(el_tables) if el_tables else 0.0
+    if produced_models is not None:
+        metrics["models_not_built_by_dbt"] = float(len(not_dbt))
+    n_models = len(models)
     stage1 = float(bool(el_tables) and all(el_tables.values()))
     passed = sum(official_pass.values())
     metrics["official_style/stage1_success"] = stage1
     metrics["official_style/models_passed_frac"] = passed / n_models if n_models else 0.0
     # Official stage 2 only grades tasks whose stage 1 succeeded.
     metrics["official_style/task_success"] = float(stage1 == 1.0 and passed == n_models)
+    return GradeResult(reward=reward, metrics=metrics, el_tables=el_tables, models=models)
+
+
+def _and_models(a: ModelResult, b: ModelResult) -> ModelResult:
+    return ModelResult(
+        name=a.name,
+        exists=a.exists and b.exists,
+        row_count_match=a.row_count_match and b.row_count_match,
+        correct=a.correct and b.correct,
+        columns={c: ok and b.columns.get(c, False) for c, ok in a.columns.items()},
+        missing_columns=sorted(set(a.missing_columns) | set(b.missing_columns)),
+    )
+
+
+def combine(
+    live: GradeResult,
+    replays: dict[str, GradeResult],
+    weights: RewardWeights | None = None,
+) -> GradeResult:
+    """Keep a credit only if the live grade and every replay grade agree on it.
+
+    EL table, model and column credits are AND-ed across ``live`` and each
+    replay (e.g. ``{"replay": ..., "hidden": ...}``); the reward is recomputed
+    from the combined flags. Per-grading scores are kept as ``<label>/...``
+    metrics; ``official_style/*`` and ``warehouse_missing`` describe the live state.
+    """
+    weights = weights or RewardWeights()
+    el_tables = dict(live.el_tables)
+    models = dict(live.models)
+    for r in replays.values():
+        el_tables = {t: ok and r.el_tables.get(t, False) for t, ok in el_tables.items()}
+        models = {n: _and_models(m, r.models[n]) for n, m in models.items()}
+    reward, el, t_model, t_col = _scores(el_tables, models, weights)
+    metrics = _base_metrics(reward, el, t_model, t_col, el_tables, models)
+    for key, value in live.metrics.items():
+        if key.startswith("official_style/") or key in ("warehouse_missing",):
+            metrics[key] = value
+        if key in ("reward", "el", "t_model", "t_col", "el_content_checked_frac"):
+            metrics[f"live/{key}"] = value
+    for name, m in live.models.items():
+        metrics[f"model/{name}/live_correct"] = float(m.correct)
+    for label, r in replays.items():
+        for key in ("reward", "el", "t_model", "t_col", "models_not_built_by_dbt"):
+            if key in r.metrics:
+                metrics[f"{label}/{key}"] = r.metrics[key]
+        # Models correct in the live state but wrong in this replay: the
+        # warehouse looked right, the pipeline does not reproduce it.
+        metrics[f"{label}_mismatch"] = float(
+            sum(live.models[n].correct and not r.models[n].correct for n in live.models)
+        )
     return GradeResult(reward=reward, metrics=metrics, el_tables=el_tables, models=models)
