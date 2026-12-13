@@ -190,6 +190,10 @@ def make_adapter(config: ELTEnvConfig) -> DestinationAdapter:
         from elt_rl.destinations.snowflake_adapter import SnowflakeAdapter
 
         return SnowflakeAdapter()
+    if config.destination == "postgres":
+        from elt_rl.destinations.postgres_adapter import PostgresAdapter
+
+        return PostgresAdapter()
     raise ValueError(f"unknown destination {config.destination!r}")
 
 
@@ -215,6 +219,7 @@ ARTIFACT_EXCLUDES = [
     ".user.yml",
     "__pycache__",
     ".terraform",  # provider symlinks into the image (credentialed sandbox)
+    ".snowflake",  # warehouse key file (credentialed sandbox), never an artifact
 ]
 _semaphores: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Semaphore]] = (
     weakref.WeakKeyDictionary()
@@ -361,6 +366,7 @@ class ELTRollout:
             files[".dbt/profiles.yml"] = yaml.safe_dump(
                 adapter.dbt_profile_for(namespace), sort_keys=False
             )
+            files.update(adapter.sandbox_files(namespace))
             files.setdefault("elt/.keep", "")
             sandbox = await cls._start_sandbox(rollout_id, config, adapter, namespace, files)
         except BaseException:
@@ -490,6 +496,7 @@ class ELTRollout:
             files[".dbt/profiles.yml"] = yaml.safe_dump(
                 self.adapter.dbt_profile_for(ns), sort_keys=False
             )
+            files.update(self.adapter.sandbox_files(ns))
             sandbox = await self._start_sandbox(ns.rollout_id, cfg, self.adapter, ns, files)
             info["el_ok"] = 0.0
             if el_path in self.artifacts:

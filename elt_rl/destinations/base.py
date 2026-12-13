@@ -139,6 +139,15 @@ class DestinationAdapter(ABC):
         writable host path (DuckDB: the rollout's raw database folder, read-only)."""
         return []
 
+    def sandbox_files(self, namespace: Namespace) -> dict[str, bytes]:
+        """Extra files written into /workspace when the sandbox starts (paths relative
+        to /workspace), e.g. a warehouse key file. Never captured as artifacts."""
+        return {}
+
+    def egress_hosts(self) -> tuple[str, ...]:
+        """host:port the sandbox must reach in credentialed mode (cloud warehouses)."""
+        return ()
+
     # --- warehouse state that lives inside the sandbox -----------------------
     # A local warehouse whose models database is written by dbt inside the sandbox
     # keeps that database in a size-limited tmpfs of the sandbox (not on a host
