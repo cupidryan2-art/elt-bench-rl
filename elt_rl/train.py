@@ -42,7 +42,13 @@ from pathlib import Path
 from typing import Any
 
 from elt_rl import budget, tinker_setup, transcripts
-from elt_rl.env import RUN_STATS, ELTDatasetBuilder, ELTEnvConfig, ELTEnvGroupBuilder
+from elt_rl.env import (
+    OFFICIAL_TASK_PREFIX,
+    RUN_STATS,
+    ELTDatasetBuilder,
+    ELTEnvConfig,
+    ELTEnvGroupBuilder,
+)
 from elt_rl.health import batch_health_metrics
 from elt_rl.tasks.loader import TOY_TASKS_DIR
 
@@ -305,9 +311,24 @@ async def leftover_sandboxes() -> list[str]:
     return await list_sandbox_containers()
 
 
+OFFICIAL_IMAGE = "elt-rl-sandbox-official:0.1"
+
+
+def is_official(name: str) -> bool:
+    return name.startswith(OFFICIAL_TASK_PREFIX)
+
+
 def task_dirs(names: list[str]) -> list[str]:
+    """Toy task names -> folders; ``official:<task>`` is kept as is (Phase 4B:
+    credentialed mode, Snowflake + Airbyte). Mixing both in one run is refused:
+    the env config (warehouse, EL backend, image) is per run."""
+    if any(is_official(n) for n in names) and not all(is_official(n) for n in names):
+        raise SystemExit("do not mix toy and official:<task> tasks in one run")
     dirs = []
     for n in names:
+        if is_official(n):
+            dirs.append(n)
+            continue
         d = TOY_TASKS_DIR / n
         if not (d / "config.yaml").is_file():
             raise SystemExit(f"unknown toy task {n!r}")
@@ -316,7 +337,13 @@ def task_dirs(names: list[str]) -> list[str]:
 
 
 def env_config(args: argparse.Namespace, run_dir: Path) -> ELTEnvConfig:
+    official = any(is_official(t) for t in (getattr(args, "tasks", None) or []))
+    credentialed: dict[str, Any] = {}
+    if official:  # Snowflake + Airbyte, credentialed sandbox (Phase 4B)
+        credentialed = {"destination": "snowflake", "el_backend": "airbyte"}
+        credentialed["image"] = OFFICIAL_IMAGE
     return ELTEnvConfig(
+        **credentialed,
         max_turns=args.max_turns,
         max_generation_tokens=args.max_tokens,
         max_trajectory_tokens=args.max_trajectory_tokens,
@@ -452,7 +479,7 @@ async def run_r1(args: argparse.Namespace, run_dir: Path) -> dict[str, Any]:
     report["seconds"] = time.monotonic() - t0
     report["usage"] = usage_dict(budget.usage_from_groups(groups), args.model)
     report["groups"] = [
-        {"task": Path(b.task_dir).name, "rewards": g.get_total_rewards()}
+        {"task": b.task_name, "rewards": g.get_total_rewards()}
         for b, g in zip(builders, groups, strict=True)
     ]
     return report

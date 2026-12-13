@@ -3,7 +3,7 @@ OFFICIAL_IMAGE ?= elt-rl-sandbox-official:0.1
 OFFICIAL_TASK ?= trains
 UV ?= uv
 
-.PHONY: setup lint format test integration tinker-test rl-offline rl-offline-example rl-step sandbox-image sandbox-image-official ground-truth clean-sandboxes official-setup official-down airbyte-test snowflake-test snowflake-keygen
+.PHONY: setup lint format test integration tinker-test rl-offline rl-offline-example rl-step sandbox-image sandbox-image-official ground-truth clean-sandboxes official-setup official-down airbyte-test snowflake-test snowflake-keygen snowflake-egress official-rollout official-agent-rollout
 
 setup:
 	$(UV) sync
@@ -68,8 +68,30 @@ snowflake-keygen:
 	$(UV) run python -m elt_rl.official snowflake-keygen
 
 # Live Snowflake checks (part B); skipped without config/snowflake.yaml + secrets/.
-snowflake-test:
+snowflake-test: sandbox-image-official
 	$(UV) run pytest -q -m snowflake
+
+# Find the extra egress hosts (CRL distribution points, result stage) a credentialed
+# sandbox needs for your account and store them in config/snowflake.yaml.
+snowflake-egress: sandbox-image-official
+	$(UV) run python -m elt_rl.official snowflake-egress --write
+
+# Criterion (2) end to end with YOUR Snowflake account (README, "Reproducing
+# criterion (2)"): sources + connector, egress discovery, the scripted gold rollout
+# through the full env (live + replay grading) with ELT-Bench's own evaluator on the
+# final state, then cleanup. If TINKER_API_KEY is in .env, also one model rollout
+# (R1, sampling only) on the same task. Output: runs/phase4b/, runs/official-r1-*/
+official-rollout: official-setup snowflake-egress
+	$(UV) run python scripts/official_rollout.py --task $(OFFICIAL_TASK) --policy gold --official-eval
+	@if $(UV) run python -c "import sys; from elt_rl.tinker_setup import load_api_key; sys.exit(0 if load_api_key() else 1)"; then \
+		$(MAKE) official-agent-rollout; \
+	else echo "TINKER_API_KEY not in .env: model rollout skipped (gold rollout done)"; fi
+
+# One model rollout (R1: sampling only, no training) on the official task. Needs
+# TINKER_API_KEY in .env and a positive prepaid balance (free-tier model, $0).
+official-agent-rollout: sandbox-image-official
+	$(UV) run python -m elt_rl.train r1 --tasks official:$(OFFICIAL_TASK) --group-size 1 \
+		--max-turns 30 --command-timeout 600 --run-name official-r1-$(OFFICIAL_TASK)
 
 ground-truth: sandbox-image
 	$(UV) run python scripts/build_ground_truth.py
