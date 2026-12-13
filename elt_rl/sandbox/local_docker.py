@@ -45,6 +45,12 @@ from dataclasses import dataclass, field
 from tinker_cookbook.sandbox.sandbox_interface import SandboxResult, SandboxTerminatedError
 
 from elt_rl.destinations.base import Mount
+from elt_rl.sandbox.egress import (  # noqa: F401  (re-exported)
+    EGRESS_DENYLIST,
+    AirbytePolicy,
+    EgressGateway,
+    EgressSpec,
+)
 from elt_rl.truncation import CappedBuffer
 
 logger = logging.getLogger(__name__)
@@ -72,38 +78,39 @@ class SandboxLimits:
     state_size: str = "192m"
 
 
-# Domains that must never be reachable from a credentialed-mode sandbox: the
-# official ELT-Bench ground truth is a public Hugging Face dataset.
-EGRESS_DENYLIST = ("huggingface.co", "hf.co", "cdn-lfs.huggingface.co", "cdn-lfs.hf.co")
-
-
 @dataclass(frozen=True)
 class NetworkPolicy:
     """Sandbox network access.
 
     ``mode="none"`` (local, credential-free mode): no network interface at all.
-    ``mode="allowlist"`` (credentialed mode, Phase 4): egress only to
-    ``allow_hosts`` (the warehouse host, e.g. ``<account>.snowflakecomputing.com``),
-    enforced by an egress proxy / firewall outside the sandbox; everything in
-    :data:`EGRESS_DENYLIST` stays blocked even if listed. Not implemented yet.
+    ``mode="allowlist"`` (credentialed mode, Phase 4): the sandbox sits on its own
+    ``--internal`` network whose only way out is an allowlisting proxy sidecar
+    (:mod:`elt_rl.sandbox.egress`). ``allow_hosts`` are ``host:port`` entries
+    (``host`` alone means port 443); :data:`EGRESS_DENYLIST` stays blocked even if
+    listed. ``airbyte`` adds the Airbyte API with its per-rollout policy.
     """
 
     mode: str = "none"
     allow_hosts: tuple[str, ...] = field(default_factory=tuple)
+    upstream_networks: tuple[str, ...] = ("bridge",)
+    airbyte: AirbytePolicy | None = None
+
+    def egress_spec(self) -> EgressSpec:
+        allow = tuple(h if ":" in h else f"{h}:443" for h in self.allow_hosts)
+        return EgressSpec(
+            allow=allow, upstream_networks=self.upstream_networks, airbyte=self.airbyte
+        )
 
     def docker_args(self) -> list[str]:
+        """Static ``docker run`` network args (``mode="none"`` only; the allowlist
+        needs a gateway started per sandbox, see :meth:`LocalDockerSandbox.create`)."""
         if self.mode == "none":
-            if self.allow_hosts:
-                raise ValueError("allow_hosts needs mode='allowlist'")
+            if self.allow_hosts or self.airbyte:
+                raise ValueError("allow_hosts / airbyte need mode='allowlist'")
             return ["--network", "none"]
         if self.mode == "allowlist":
-            bad = [h for h in self.allow_hosts if any(h.endswith(d) for d in EGRESS_DENYLIST)]
-            if bad:
-                raise ValueError(f"egress to {bad} is never allowed (public ground truth)")
-            raise NotImplementedError(
-                "credentialed-mode egress allowlist is Phase 4: run the sandbox on an "
-                "internal network whose only route out is a proxy allowing allow_hosts"
-            )
+            self.egress_spec()  # validates; refuses EGRESS_DENYLIST
+            raise RuntimeError("mode='allowlist' needs an EgressGateway (use create())")
         raise ValueError(f"unknown network mode {self.mode!r}")
 
 
@@ -202,6 +209,8 @@ class LocalDockerSandbox:
         self._limits = limits or SandboxLimits()
         self._closed = False
         self._stopped = False
+        # Credentialed mode: the internal network + egress proxy of this sandbox.
+        self.gateway: EgressGateway | None = None
         # Infrastructure failures that survived one retry (see module docstring).
         self.infra_failures: list[str] = []
         # Why the last export_tar returned None: "too_big", "timeout" or "failed: ...".
@@ -234,6 +243,12 @@ class LocalDockerSandbox:
                 raise ValueError(f"writable host mount refused: {m.host_path}")
         uid, gid = os.getuid(), os.getgid()
         name = f"elt-sbx-{rollout_id}".replace("_", "-")
+        gateway: EgressGateway | None = None
+        if network.mode == "allowlist":
+            gateway = await EgressGateway.start(rollout_id, network.egress_spec(), image)
+            network_args = gateway.sandbox_docker_args()
+        else:
+            network_args = network.docker_args()
         args = [
             "run",
             "-d",
@@ -243,7 +258,7 @@ class LocalDockerSandbox:
             f"{LABEL}=1",
             "--label",
             f"elt-rl.rollout={rollout_id}",
-            *network.docker_args(),
+            *network_args,
             "--cpus",
             str(limits.cpus),
             "--memory",
@@ -279,12 +294,20 @@ class LocalDockerSandbox:
                 f"type=bind,source={m.host_path},target={m.container_path},readonly",
             ]
         args += [image, "sleep", "infinity"]
-        code, _out, err = await _docker(*args, timeout=startup_timeout)
+        try:
+            code, _out, err = await _docker(*args, timeout=startup_timeout)
+        except BaseException:
+            if gateway is not None:
+                await gateway.cleanup()
+            raise
         if code != 0:
             # The name may be taken by a half-created container; remove it.
             await _docker("rm", "-f", name, timeout=30)
+            if gateway is not None:
+                await gateway.cleanup()
             raise RuntimeError(f"docker run failed for {name}: {err.strip()}")
         sandbox = cls(name, uid, gid, limits)
+        sandbox.gateway = gateway
         try:
             if files:
                 await sandbox.put_files(files)
@@ -621,6 +644,8 @@ class LocalDockerSandbox:
                 logger.warning("removing sandbox %s failed: %s", self._name, err.strip())
         except Exception as e:  # cleanup must not raise
             logger.warning("removing sandbox %s failed: %s", self._name, e)
+        if self.gateway is not None:
+            await self.gateway.cleanup()
 
 
 async def list_sandbox_containers() -> list[str]:

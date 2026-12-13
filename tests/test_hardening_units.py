@@ -227,8 +227,13 @@ def test_network_policy_hook():
         NetworkPolicy(mode="none", allow_hosts=("x.snowflakecomputing.com",)).docker_args()
     with pytest.raises(ValueError, match="never allowed"):
         NetworkPolicy(mode="allowlist", allow_hosts=("huggingface.co",)).docker_args()
-    with pytest.raises(NotImplementedError):
+    # Phase 4: the allowlist is enforced by a per-sandbox gateway (internal network +
+    # proxy), started by LocalDockerSandbox.create, not by static docker args.
+    with pytest.raises(RuntimeError, match="EgressGateway"):
         NetworkPolicy(mode="allowlist", allow_hosts=("x.snowflakecomputing.com",)).docker_args()
+    spec = NetworkPolicy(mode="allowlist", allow_hosts=("x.snowflakecomputing.com",)).egress_spec()
+    assert spec.allow == ("x.snowflakecomputing.com:443",)
+    assert "huggingface.co" in spec.proxy_env()["DENY"]
     cfg = ELTEnvConfig(network_mode="allowlist", egress_allowlist=("x.snowflakecomputing.com",))
     assert cfg.network_policy().allow_hosts == ("x.snowflakecomputing.com",)
 
