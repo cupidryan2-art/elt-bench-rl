@@ -225,6 +225,53 @@ def policy_messages(task: TaskBundle, policy: str) -> list[Message]:
     raise ValueError(f"unknown policy {policy!r}; choose from {POLICIES}")
 
 
+# --- official tasks (Phase 4B: Airbyte + Terraform, credentialed sandbox) -------------
+OFFICIAL_POLICIES = ("gold", "empty", "duplicate_sync")
+TERRAFORM_APPLY = (
+    "cd elt && terraform init -input=false -no-color > /tmp/tf_init.log 2>&1 "
+    "|| { tail -n 20 /tmp/tf_init.log; exit 3; }; "
+    "terraform apply -auto-approve -input=false -no-color 2>&1 | tail -n 4"
+)
+
+
+def official_policy_messages(
+    task: TaskBundle, config: dict[str, Any], policy: str, destination_kind: str = "snowflake"
+) -> list[Message]:
+    """Scripted policies for an official task with a hand-written gold solution
+    (``elt_rl/official_gold/<task>``). ``config`` is the rollout's rendered
+    config.yaml (what an agent reads from /workspace/config.yaml): the gold
+    Terraform is filled in from it, as an agent would copy the values.
+
+    * ``gold``: write Terraform + dbt project, ``terraform apply``, ``run_sync``,
+      a ``sql_query``, ``dbt run``, ``submit``;
+    * ``empty``: ``submit`` at once;
+    * ``duplicate_sync``: like gold with two ``run_sync`` calls (append mode:
+      every raw row twice, the EL check must fail).
+    """
+    from elt_rl.official import gold
+
+    if policy == "empty":
+        return [call("submit")]
+    if policy not in OFFICIAL_POLICIES:
+        raise ValueError(f"unknown official policy {policy!r}; choose from {OFFICIAL_POLICIES}")
+    tf = gold.render_terraform(task.name, gold.terraform_values(config, {}), destination_kind)
+    files = {**tf, **gold.dbt_files(task.name)}
+    syncs = [call("run_sync")] * (2 if policy == "duplicate_sync" else 1)
+    return [
+        call("bash", command="ls /workspace /workspace/elt && cat /workspace/data_model.yaml"),
+        *[call("write_file", path=path, content=text) for path, text in files.items()],
+        call("bash", command=TERRAFORM_APPLY),
+        *syncs,
+        call(
+            "sql_query",
+            sql="select table_name, row_count from information_schema.tables "
+            "where table_type = 'BASE TABLE' order by 1",
+        ),
+        call("bash", command="cd elt/dbt && dbt run 2>&1 | tail -n 6"),
+        call("submit"),
+    ]
+
+
 def _manual_sql(task: TaskBundle) -> str:
     """The gold models as plain CREATE TABLE AS statements (no dbt)."""
     models = _gold_models(task)
