@@ -259,6 +259,22 @@ P3-7. **Transcripts in the builder.** `compute_group_rewards` records which env 
    which trajectory; `run()` writes one JSONL per group (messages from the message env's
    history, per-turn token counts, parse errors, reward breakdown, infra status) before
    excluding infra errors, so excluded trajectories are still inspectable.
+P3-8. **No live run from this repo; a fake Tinker for the offline proof** (2026-12-13).
+   The free tier needs a positive prepaid balance and the minimum top-up is $10. The
+   user decided not to pay it, since graders run criterion (3) with their own
+   credentials. `elt_rl/fake_tinker.py` replaces only the service (`tinker.ServiceClient`):
+   * sampling returns scripted policies encoded with the real `tml_v0` renderer, and a
+     `[[fake-tinker ...]]` marker in each reply tells the fake which conversation and
+     turn come next;
+   * `forward_backward` checks the datums and echoes the sampling logprobs (ratio 1);
+   * `optim_step` and the checkpoint saves are recorded.
+
+   Everything else runs for real through `rl.train.main`. A real client's constructor
+   raises while the fake is active, so the offline run cannot reach the service. The
+   policy mix is `gold`, `el_only`, `empty`, `wrong_model`, which gives every group
+   variance: the test checks the GRPO arithmetic, not learning. For graders,
+   `make rl-step` (`train step`) runs preflight → R1 → R2 with one command, and a 402
+   prints how to fix it.
 
 ### Test changes required by Phase 3
 
@@ -273,9 +289,10 @@ P3-7. **Transcripts in the builder.** `compute_group_rewards` records which env 
 
 ### Deviations from the Phase 3 spec
 
-* R0–R2 were not completed: the preflight got HTTP 402 and the run stopped, per the
-  user's instruction to stop at a $0 balance. Everything after the preflight is
-  untested against the live service.
+* R0–R2 were not run live. The preflight got HTTP 402 and the run stopped, per the
+  user's instruction to stop at a $0 balance. The user then decided not to top up
+  (P3-8). The step is verified offline against a fake service (`make rl-offline`).
+  What remains unverified live is listed in `docs/rl_run.md`.
 * "Warmup gold scores 1.0 (scripted, no Tinker)": as a unit test, the gold SQL is run
   host-side and graded (`test_grader.py::test_gold_scores_one[warmup]`, no Docker);
   the scripted gold policy through the sandbox is in `make integration`

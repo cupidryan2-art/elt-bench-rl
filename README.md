@@ -13,8 +13,9 @@ replay of the submitted pipeline, replay on hidden perturbed data, freeze-on-sub
 grading of every trajectory however it ended, and adversarial scripted policies that
 prove each defense. Phase 3 hooks the environment to Tinker (`elt_rl/train.py`: budget
 guard, termination-policy assertion, health metrics, transcripts, infra-error
-handling, a `warmup` toy task); its live runs are blocked by a Tinker billing error
-(HTTP 402) so far: see [docs/rl_run.md](docs/rl_run.md).
+handling, a `warmup` toy task). The RL step is verified offline against a fake Tinker
+service (`make rl-offline`), and graders can run it live with one command (`make rl-step`).
+See [docs/rl_run.md](docs/rl_run.md).
 
 Background and repo findings: [docs/phase0_recon.md](docs/phase0_recon.md). Decisions:
 [docs/design_notes.md](docs/design_notes.md). Loopholes and defenses:
@@ -61,9 +62,9 @@ Package layout (`elt_rl/`): `tasks/` (bundle loader), `toy_tasks/` (4 synthetic 
 `destinations/` (adapter interface, DuckDB, Snowflake stub, SQL guard), `el_backends/`
 (interface, local loader, Airbyte stub), `sandbox/` (Dockerfile + `LocalDockerSandbox`),
 `tools.py`, `grader.py`, `hidden_data.py`, `health.py`, `prompts.py`, `env.py`,
-`scripted.py`; Phase 3: `train.py` (CLI for R0–R2), `budget.py` +
+`scripted.py`; Phase 3: `train.py` (CLI for R0–R2, `step`, `offline`), `budget.py` +
 `configs/tinker_prices.yaml` (cost guard), `tinker_setup.py` (key from `.env`, 402 stop,
-preflight), `transcripts.py`.
+preflight), `transcripts.py`, `fake_tinker.py` (fake service for the offline run).
 
 Reward: `0.3 * EL + 0.6 * T_model + 0.1 * T_col` (configurable), where EL = fraction of
 source tables whose raw table has the right content (row count + content fingerprint),
@@ -103,30 +104,55 @@ Other targets: `make test` (unit tests, no Docker), `make lint` (ruff + format c
 `make ground-truth` (rebuild toy ground truth by running the gold solutions),
 `make clean-sandboxes` (remove containers left by a crashed run).
 
-## Phase 3: running the RL step (needs a Tinker key)
+## Reproducing criterion (3): one Tinker RL step
 
-Put `TINKER_API_KEY=...` in `.env` (gitignored; nothing else is read from it, and the
-key is never printed or logged). Default model: the free tier
-`thinkingmachines/Inkling-2-Mini:peft:65536:free` (renderer `tml_v0`); a paid model
-needs `--allow-paid` and passes the same budget guard (`--max-usd`, default 0).
+**Live (graders, needs a Tinker key):** put `TINKER_API_KEY=...` in `.env` (gitignored;
+nothing else is read from it, and the key is never printed or logged), then:
 
 ```bash
-uv run python -m elt_rl.train r0
+make rl-step
 ```
+
+`make rl-step` runs the preflight, then R1 (one `warmup` episode, sampling only), then
+R2: one RL step with 4 groups × 4 trajectories on `warmup` + the 3 toy tasks, exactly
+one `forward_backward` + `optim_step`, and the final checkpoint save.
+
+* Model: the free tier `thinkingmachines/Inkling-2-Mini:peft:65536:free` (renderer `tml_v0`).
+* **Expected cost: $0.00**, provided the account has a positive prepaid balance.
+* Expected runtime: about 5–20 minutes. This is an estimate: free-tier throughput was
+  not measured.
+* Output: `runs/step-<time>/r1/` and `runs/step-<time>/r2/`. R2 writes `report.json`
+  (per-group rewards, variance, advantages, loss, proof of `optim_step`, the checkpoint
+  path, tokens and USD), `metrics.jsonl` with our `health/*` metrics, `health.jsonl`,
+  `checkpoints.jsonl`, `transcripts/*.jsonl`, `best_trajectory.md` and
+  `worst_trajectory.md`.
+* If Tinker returns HTTP 402, the run stops at once (exit code 3) and prints: `Tinker free tier
+  requires a positive prepaid balance; add credit in the console and rerun.`
+* A paid model needs `--allow-paid` and passes the same budget guard (`--max-usd`,
+  default 0).
+
+**Offline (no key, no network, about 30 s):**
 
 ```bash
-uv run python -m elt_rl.train r1 --tasks warmup
+make rl-offline
 ```
 
-```bash
-uv run python -m elt_rl.train r2
-```
+This runs the same R2 code path against a fake Tinker service (`elt_rl/fake_tinker.py`).
+The cookbook loop, our env, the Docker sandboxes and the grader are real; sampling returns
+scripted policies (gold, el_only, empty, wrong_model in each group) encoded with the real
+renderer. The test checks the rewards, the variance in every group, the group-mean
+advantages, the datum shapes, one `forward_backward`, one `optim_step`, the checkpoint
+save, the health metrics and the transcripts. A sample output is committed in
+[docs/examples/offline_rl_step/](docs/examples/offline_rl_step/README.md) (fake-Tinker
+results, labeled as such).
 
-Each run writes `runs/<run>/` (gitignored): `run.log`, `report.json`, the cookbook's
-`metrics.jsonl` / `checkpoints.jsonl`, `health.jsonl`, `transcripts/*.jsonl`,
-`best_trajectory.md`, `worst_trajectory.md`. HTTP 402 from Tinker (e.g. a $0 balance)
-stops a run at once (exit code 3). `make tinker-test` runs the live checks (skipped
-without a key); `make test` and `make integration` never need the key.
+| verified offline | not verified live (reason: free tier needs a prepaid balance; minimum $10, not paid) |
+|---|---|
+| cookbook loop + env + sandboxes + grader for one step; termination policy (`zero_reward_on_limit=False`) on every group; advantages, datums, 1 × `forward_backward`, 1 × `optim_step`, checkpoint save; `tml_v0` encode / parse of tool calls; health metrics, transcripts; budget guard, 402 stop | model availability on the service; what the real model emits and whether it parses; the service accepting our training and checkpoint requests; throughput and rate limits; the rewards a real model gets |
+
+Details, the separate R0 / R1 / R2 commands and the full status table:
+[docs/rl_run.md](docs/rl_run.md). `make tinker-test` runs the live checks (skipped
+without a key). `make test`, `make integration` and `make rl-offline` never need the key.
 
 ## How to add a new warehouse
 
@@ -156,4 +182,4 @@ the Phase 4 plan in its docstrings; the EL side has the same pattern
 |---|---|
 | 1. credential-free local integration test | **done**: `make integration` (DuckDB + local loader + Docker sandbox, scripted policies); Phase 2 added replay + hidden-data grading and 8 adversarial policies with reward bounds ([docs/reward_hacking.md](docs/reward_hacking.md)) |
 | 2. credentialed rollout on an official ELT-Bench task | not started (Phase 4: `SnowflakeAdapter`, `AirbyteBackend`, task `trains`); the loader already reads the official `trains` bundle |
-| 3. one Tinker RL step with execution-derived rewards | **implemented, not yet run**: `python -m elt_rl.train r2` runs the cookbook's `rl.train.main` with our dataset, rewards from `compute_group_rewards` (live + replay + hidden grading), our termination policy (asserted), health metrics in the training log, transcripts. The live run stopped at the preflight: Tinker returned HTTP 402 (the free tier needs a positive prepaid balance), so no step was taken; cost $0. Details and reproduce commands: [docs/rl_run.md](docs/rl_run.md) |
+| 3. one Tinker RL step with execution-derived rewards | **implemented; verified offline, not run live**. `make rl-step` (graders, own key) runs the cookbook's `rl.train.main` with our dataset: rewards from `compute_group_rewards` (live + replay + hidden grading), our termination policy (asserted), health metrics in the training log, transcripts, one `optim_step`, a checkpoint. `make rl-offline` runs that same path against a fake Tinker service and checks every step of it ([example output](docs/examples/offline_rl_step/README.md)). We did not run it live: the free tier needs a positive prepaid balance (minimum top-up $10), which we chose not to pay; our only live call got HTTP 402 and cost $0. Details: [docs/rl_run.md](docs/rl_run.md) |
