@@ -1,7 +1,12 @@
-"""Credential-free end-to-end check of the official task through Airbyte (Phase 4A).
+"""End-to-end check of an official task's gold pipeline through Airbyte.
 
-The gold pipeline of an official task runs the official way, with a local Postgres
-standing in for Snowflake:
+Phase 4A: credential-free, with a local Postgres standing in for Snowflake
+(``--destination postgres``, the default). Phase 4B: ``--destination snowflake``
+loads into a per-rollout Snowflake database with the key-pair service user (the
+Airbyte destination and dbt use the same key), and dbt runs inside the credentialed
+sandbox through the egress proxy instead of a validation container.
+
+The steps (Postgres wording):
 
 1. a rollout namespace (schema ``r_<id>``) in the local Postgres destination;
 2. a credentialed-mode sandbox (image ``elt-rl-sandbox-official``) on an internal
@@ -35,25 +40,16 @@ import yaml
 from elt_rl import grader
 from elt_rl.destinations.postgres_adapter import PostgresAdapter
 from elt_rl.el_backends.airbyte import AirbyteBackend, name_prefix
-from elt_rl.el_backends.airbyte_api import (
-    FILE_SOURCE_DEFINITION,
-    POSTGRES_DESTINATION_DEFINITION,
-    AirbyteCredentials,
-)
+from elt_rl.el_backends.airbyte_api import POSTGRES_DESTINATION_DEFINITION, AirbyteCredentials
 from elt_rl.official import gold
 from elt_rl.official.services import NETWORK, pg_credentials
 from elt_rl.official.tasks import (
-    AIRBYTE_ENDPOINT,
     airbyte_definitions,
+    credentialed_policy,
     load_official_task_with_data,
     render_airbyte_config,
 )
-from elt_rl.sandbox.local_docker import (
-    AirbytePolicy,
-    LocalDockerSandbox,
-    NetworkPolicy,
-    read_tar_members,
-)
+from elt_rl.sandbox.local_docker import LocalDockerSandbox, read_tar_members
 
 OFFICIAL_IMAGE = "elt-rl-sandbox-official:0.1"
 
@@ -91,50 +87,59 @@ def _docker_ids(*args: str) -> list[str]:
     return subprocess.run(["docker", *args], capture_output=True, text=True).stdout.split()
 
 
+def _adapter(destination: str, task: str):
+    if destination == "snowflake":
+        from elt_rl.destinations.snowflake_adapter import SnowflakeAdapter
+
+        return SnowflakeAdapter(schema=task)
+    return PostgresAdapter()
+
+
 async def main(args: argparse.Namespace) -> dict:
     t_start = time.monotonic()
-    report: dict = {"task": args.task, "destination": "postgres (local, credential-free)"}
+    dest_kind = getattr(args, "destination", "postgres")
+    report: dict = {
+        "task": args.task,
+        "destination": "snowflake" if dest_kind == "snowflake" else "postgres (local)",
+    }
     task = load_official_task_with_data(args.task)
-    adapter = PostgresAdapter()
+    adapter = _adapter(dest_kind, args.task)
     backend = AirbyteBackend(adapter, job_timeout_s=args.job_timeout)
     defs = airbyte_definitions()
-    rid = f"{args.task}_val_{uuid.uuid4().hex[:8]}"
+    rid = f"{args.task}_{uuid.uuid4().hex[:10]}"
+    t0 = time.monotonic()
     ns = adapter.create_namespace(rid)
+    report["time/create_namespace_s"] = round(time.monotonic() - t0, 1)
     prefix = name_prefix(ns)
-    report.update(rollout_id=rid, name_prefix=prefix, namespace=ns.raw_schema)
+    report.update(rollout_id=rid, name_prefix=prefix, namespace=f"{ns.database}.{ns.raw_schema}")
     config = render_airbyte_config(task, adapter, ns, defs)
-    flat_urls = tuple(f["path"] for f in task.config.get("flat_files") or [])
-    creds = AirbyteCredentials.load()
-    policy = NetworkPolicy(
-        mode="allowlist",
-        upstream_networks=(NETWORK,),
-        airbyte=AirbytePolicy(
-            endpoint=AIRBYTE_ENDPOINT,
-            name_prefix=prefix,
-            auth_header=creds.auth_header,
-            source_definitions=(defs["custom_api"]["id"], FILE_SOURCE_DEFINITION),
-            destination_definitions=(POSTGRES_DESTINATION_DEFINITION,),
-            source_urls=flat_urls,
-        ),
-    )
-    pg = pg_credentials()
-    dest_values = {
-        "POSTGRES_DEFINITION_ID": POSTGRES_DESTINATION_DEFINITION,
-        "PG_HOST": pg["host_in_docker"],
-        "PG_PORT": pg["port_in_docker"],
-        "PG_DATABASE": pg["database"],
-        "PG_SCHEMA": ns.raw_schema,
-        "PG_RAW_DATA_SCHEMA": ns.details["airbyte_schema"],
-        "PG_USER": pg["username"],
-        "PG_PASSWORD": pg["password"],
-    }
+    policy = credentialed_policy(task, adapter, ns, defs, AirbyteCredentials.load())
+    if dest_kind == "snowflake":
+        dest_values: dict = {}
+    else:
+        pg = pg_credentials()
+        dest_values = {
+            "POSTGRES_DEFINITION_ID": POSTGRES_DESTINATION_DEFINITION,
+            "PG_HOST": pg["host_in_docker"],
+            "PG_PORT": pg["port_in_docker"],
+            "PG_DATABASE": pg["database"],
+            "PG_SCHEMA": ns.raw_schema,
+            "PG_RAW_DATA_SCHEMA": ns.details["airbyte_schema"],
+            "PG_USER": pg["username"],
+            "PG_PASSWORD": pg["password"],
+        }
     tf_files = gold.render_terraform(
-        args.task, gold.terraform_values(config, dest_values), "postgres"
+        args.task, gold.terraform_values(config, dest_values), dest_kind
     )
     files: dict[str, str | bytes] = {
         **task.agent_visible_files(config_text=yaml.safe_dump(config, sort_keys=False)),
         **tf_files,
+        **adapter.sandbox_files(ns),
     }
+    if dest_kind == "snowflake":
+        # dbt-snowflake runs in the sandbox itself, through the egress proxy.
+        files.update(gold.dbt_files(args.task))
+        files[".dbt/profiles.yml"] = yaml.safe_dump(adapter.dbt_profile_for(ns), sort_keys=False)
     sandbox = None
     tfstate = None
     try:
@@ -186,13 +191,22 @@ async def main(args: argparse.Namespace) -> dict:
 
         # 5. + 6. gold dbt models, then grading.
         t0 = time.monotonic()
-        code, log = dbt_run_in_validation_container(
-            gold.dbt_files(args.task), adapter.dbt_profile_for(ns)
-        )
+        if dest_kind == "snowflake":
+            r = await sandbox.run_command(
+                "cd elt/dbt && dbt run --profiles-dir /workspace/.dbt 2>&1",
+                timeout=600,
+                max_output_bytes=200_000,
+            )
+            code, log = r.exit_code, (r.stdout + r.stderr)[-3000:]
+        else:
+            code, log = dbt_run_in_validation_container(
+                gold.dbt_files(args.task), adapter.dbt_profile_for(ns)
+            )
         report["time/dbt_run_s"] = round(time.monotonic() - t0, 1)
         report["dbt_exit"] = code
         if code != 0:
             report["dbt_log_tail"] = log
+        t0 = time.monotonic()
         result = grader.grade(adapter, ns, task, gt, el_expected=expected_fp, produced_models=None)
         report["grade"] = {
             "reward": result.reward,
@@ -208,6 +222,7 @@ async def main(args: argparse.Namespace) -> dict:
             },
             "official_style/task_success": result.metrics.get("official_style/task_success"),
         }
+        report["time/grade_s"] = round(time.monotonic() - t0, 1)
 
         # Duplicate-sync behaviour: one more sync appends every row again.
         if args.duplicate_sync:
@@ -243,11 +258,15 @@ async def main(args: argparse.Namespace) -> dict:
 def cli(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--task", default="trains")
-    p.add_argument("--out", type=Path, default=Path("runs/phase4a/validate_trains.json"))
+    p.add_argument("--destination", choices=("postgres", "snowflake"), default="postgres")
+    p.add_argument("--out", type=Path, default=None)
     p.add_argument("--job-timeout", type=float, default=900)
     p.add_argument("--tf-timeout", type=int, default=900)
     p.add_argument("--duplicate-sync", action="store_true")
     a = p.parse_args(argv)
+    if a.out is None:
+        phase = "phase4b" if a.destination == "snowflake" else "phase4a"
+        a.out = Path(f"runs/{phase}/validate_{a.task}_{a.destination}.json")
     rep = asyncio.run(main(a))
     a.out.parent.mkdir(parents=True, exist_ok=True)
     a.out.write_text(json.dumps(rep, indent=2, default=str) + "\n")
