@@ -1,0 +1,18 @@
+resource "airbyte_destination_snowflake" "dest" {
+  name          = "{{PREFIX}}snowflake"
+  workspace_id  = "{{WORKSPACE_ID}}"
+  definition_id = "{{SNOWFLAKE_DEFINITION_ID}}"
+  configuration = {
+    host      = "{{SNOWFLAKE_HOST}}"
+    role      = "{{SNOWFLAKE_ROLE}}"
+    warehouse = "{{SNOWFLAKE_WAREHOUSE}}"
+    database  = "{{SNOWFLAKE_DATABASE}}"
+    schema    = "{{SNOWFLAKE_SCHEMA}}"
+    username  = "{{SNOWFLAKE_USER}}"
+    credentials = {
+      key_pair_authentication = {
+        private_key = file("{{SNOWFLAKE_PRIVATE_KEY_PATH}}")
+      }
+    }
+  }
+}

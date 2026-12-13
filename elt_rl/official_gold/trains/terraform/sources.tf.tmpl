@@ -1,0 +1,24 @@
+# custom_api: the published ELT-Bench REST connector; stream `cars`.
+resource "airbyte_source_custom" "cars" {
+  name          = "{{PREFIX}}cars_api"
+  workspace_id  = "{{WORKSPACE_ID}}"
+  definition_id = "{{CUSTOM_API_DEFINITION_ID}}"
+  configuration = jsonencode({})
+}
+
+# flat_files: the public CSV `train`.
+resource "airbyte_source_file" "train" {
+  name          = "{{PREFIX}}train_file"
+  workspace_id  = "{{WORKSPACE_ID}}"
+  definition_id = "{{FILES_DEFINITION_ID}}"
+  configuration = {
+    dataset_name = "train"
+    format       = "csv"
+    url          = "{{TRAIN_URL}}"
+    provider = {
+      https_public_web = {
+        user_agent = false
+      }
+    }
+  }
+}

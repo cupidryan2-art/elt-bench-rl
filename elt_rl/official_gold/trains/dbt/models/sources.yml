@@ -1,0 +1,8 @@
+version: 2
+sources:
+  - name: raw
+    # Official layout: Airbyte writes the raw tables into the same schema as the models.
+    schema: "{{ target.schema }}"
+    tables:
+      - name: cars
+      - name: train

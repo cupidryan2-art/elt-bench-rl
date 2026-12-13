@@ -1,0 +1,18 @@
+# Credential-free validation only (local Postgres stands in for Snowflake).
+resource "airbyte_destination_postgres" "dest" {
+  name          = "{{PREFIX}}postgres"
+  workspace_id  = "{{WORKSPACE_ID}}"
+  definition_id = "{{POSTGRES_DEFINITION_ID}}"
+  configuration = {
+    host            = "{{PG_HOST}}"
+    port            = {{PG_PORT}}
+    database        = "{{PG_DATABASE}}"
+    schema          = "{{PG_SCHEMA}}"
+    raw_data_schema = "{{PG_RAW_DATA_SCHEMA}}"
+    username        = "{{PG_USER}}"
+    password        = "{{PG_PASSWORD}}"
+    ssl_mode = {
+      disable = {}
+    }
+  }
+}

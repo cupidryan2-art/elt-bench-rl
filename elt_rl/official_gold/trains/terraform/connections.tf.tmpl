@@ -1,0 +1,35 @@
+resource "airbyte_connection" "cars" {
+  name                 = "{{PREFIX}}cars"
+  source_id            = airbyte_source_custom.cars.source_id
+  destination_id       = airbyte_destination_{{DESTINATION_KIND}}.dest.destination_id
+  namespace_definition = "destination"
+  schedule = {
+    schedule_type = "manual"
+  }
+  configurations = {
+    streams = [
+      {
+        name      = "cars"
+        sync_mode = "full_refresh_append"
+      }
+    ]
+  }
+}
+
+resource "airbyte_connection" "train" {
+  name                 = "{{PREFIX}}train"
+  source_id            = airbyte_source_file.train.source_id
+  destination_id       = airbyte_destination_{{DESTINATION_KIND}}.dest.destination_id
+  namespace_definition = "destination"
+  schedule = {
+    schedule_type = "manual"
+  }
+  configurations = {
+    streams = [
+      {
+        name      = "train"
+        sync_mode = "full_refresh_append"
+      }
+    ]
+  }
+}

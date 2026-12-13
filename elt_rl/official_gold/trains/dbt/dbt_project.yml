@@ -1,0 +1,7 @@
+name: elt_trains
+version: "1.0.0"
+profile: elt
+model-paths: ["models"]
+models:
+  elt_trains:
+    +materialized: table
