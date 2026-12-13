@@ -70,6 +70,9 @@ def test_rollout_id_validation(adapter: DuckDBAdapter):
             adapter.create_namespace(bad)
 
 
-def test_snowflake_stub():
-    with pytest.raises(NotImplementedError):
-        SnowflakeAdapter()
+def test_snowflake_needs_its_config(tmp_path):
+    # Phase 4A replaced the stub: without config/snowflake.yaml it explains what is missing.
+    from elt_rl.destinations.snowflake_adapter import SnowflakeConfigError, SnowflakeSettings
+
+    with pytest.raises(SnowflakeConfigError, match="not found"):
+        SnowflakeAdapter(SnowflakeSettings.load(tmp_path / "snowflake.yaml"))
