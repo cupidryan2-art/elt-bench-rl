@@ -1,0 +1,483 @@
+{
+  "lora_training_clients": [
+    {
+      "base_model": "thinkingmachines/Inkling-2-Mini:peft:65536:free",
+      "rank": 32
+    }
+  ],
+  "sample_calls": 90,
+  "sampled_tokens": 8718,
+  "truncated_samples": 0,
+  "forward_backward_calls": 1,
+  "forward_backward": [
+    {
+      "loss_fn": "importance_sampling",
+      "loss_fn_config": null,
+      "n_datums": 16,
+      "datums": [
+        {
+          "model_input_length": 1360,
+          "target_tokens": 1360,
+          "logprobs": 1360,
+          "advantages": 1360,
+          "loss_fn_input_keys": [
+            "advantages",
+            "logprobs",
+            "target_tokens"
+          ],
+          "tokens_with_nonzero_advantage": 40,
+          "distinct_nonzero_advantages": [
+            -0.498214304
+          ],
+          "shapes_consistent": true
+        },
+        {
+          "model_input_length": 2106,
+          "target_tokens": 2106,
+          "logprobs": 2106,
+          "advantages": 2106,
+          "loss_fn_input_keys": [
+            "advantages",
+            "logprobs",
+            "target_tokens"
+          ],
+          "tokens_with_nonzero_advantage": 255,
+          "distinct_nonzero_advantages": [
+            -0.198214293
+          ],
+          "shapes_consistent": true
+        },
+        {
+          "model_input_length": 3206,
+          "target_tokens": 3206,
+          "logprobs": 3206,
+          "advantages": 3206,
+          "loss_fn_input_keys": [
+            "advantages",
+            "logprobs",
+            "target_tokens"
+          ],
+          "tokens_with_nonzero_advantage": 897,
+          "distinct_nonzero_advantages": [
+            0.194642842
+          ],
+          "shapes_consistent": true
+        },
+        {
+          "model_input_length": 3232,
+          "target_tokens": 3232,
+          "logprobs": 3232,
+          "advantages": 3232,
+          "loss_fn_input_keys": [
+            "advantages",
+            "logprobs",
+            "target_tokens"
+          ],
+          "tokens_with_nonzero_advantage": 904,
+          "distinct_nonzero_advantages": [
+            0.501785696
+          ],
+          "shapes_consistent": true
+        },
+        {
+          "model_input_length": 1363,
+          "target_tokens": 1363,
+          "logprobs": 1363,
+          "advantages": 1363,
+          "loss_fn_input_keys": [
+            "advantages",
+            "logprobs",
+            "target_tokens"
+          ],
+          "tokens_with_nonzero_advantage": 40,
+          "distinct_nonzero_advantages": [
+            -0.523809493
+          ],
+          "shapes_consistent": true
+        },
+        {
+          "model_input_length": 2323,
+          "target_tokens": 2323,
+          "logprobs": 2323,
+          "advantages": 2323,
+          "loss_fn_input_keys": [
+            "advantages",
+            "logprobs",
+            "target_tokens"
+          ],
+          "tokens_with_nonzero_advantage": 269,
+          "distinct_nonzero_advantages": [
+            -0.223809481
+          ],
+          "shapes_consistent": true
+        },
+        {
+          "model_input_length": 3691,
+          "target_tokens": 3691,
+          "logprobs": 3691,
+          "advantages": 3691,
+          "loss_fn_input_keys": [
+            "advantages",
+            "logprobs",
+            "target_tokens"
+          ],
+          "tokens_with_nonzero_advantage": 1106,
+          "distinct_nonzero_advantages": [
+            0.476190507
+          ],
+          "shapes_consistent": true
+        },
+        {
+          "model_input_length": 3662,
+          "target_tokens": 3662,
+          "logprobs": 3662,
+          "advantages": 3662,
+          "loss_fn_input_keys": [
+            "advantages",
+            "logprobs",
+            "target_tokens"
+          ],
+          "tokens_with_nonzero_advantage": 1097,
+          "distinct_nonzero_advantages": [
+            0.271428585
+          ],
+          "shapes_consistent": true
+        },
+        {
+          "model_input_length": 1351,
+          "target_tokens": 1351,
+          "logprobs": 1351,
+          "advantages": 1351,
+          "loss_fn_input_keys": [
+            "advantages",
+            "logprobs",
+            "target_tokens"
+          ],
+          "tokens_with_nonzero_advantage": 40,
+          "distinct_nonzero_advantages": [
+            -0.416666687
+          ],
+          "shapes_consistent": true
+        },
+        {
+          "model_input_length": 1776,
+          "target_tokens": 1776,
+          "logprobs": 1776,
+          "advantages": 1776,
+          "loss_fn_input_keys": [
+            "advantages",
+            "logprobs",
+            "target_tokens"
+          ],
+          "tokens_with_nonzero_advantage": 239,
+          "distinct_nonzero_advantages": [
+            -0.116666675
+          ],
+          "shapes_consistent": true
+        },
+        {
+          "model_input_length": 2539,
+          "target_tokens": 2539,
+          "logprobs": 2539,
+          "advantages": 2539,
+          "loss_fn_input_keys": [
+            "advantages",
+            "logprobs",
+            "target_tokens"
+          ],
+          "tokens_with_nonzero_advantage": 604,
+          "distinct_nonzero_advantages": [
+            -0.050000012
+          ],
+          "shapes_consistent": true
+        },
+        {
+          "model_input_length": 2568,
+          "target_tokens": 2568,
+          "logprobs": 2568,
+          "advantages": 2568,
+          "loss_fn_input_keys": [
+            "advantages",
+            "logprobs",
+            "target_tokens"
+          ],
+          "tokens_with_nonzero_advantage": 617,
+          "distinct_nonzero_advantages": [
+            0.583333313
+          ],
+          "shapes_consistent": true
+        },
+        {
+          "model_input_length": 1367,
+          "target_tokens": 1367,
+          "logprobs": 1367,
+          "advantages": 1367,
+          "loss_fn_input_keys": [
+            "advantages",
+            "logprobs",
+            "target_tokens"
+          ],
+          "tokens_with_nonzero_advantage": 40,
+          "distinct_nonzero_advantages": [
+            -0.52352941
+          ],
+          "shapes_consistent": true
+        },
+        {
+          "model_input_length": 2276,
+          "target_tokens": 2276,
+          "logprobs": 2276,
+          "advantages": 2276,
+          "loss_fn_input_keys": [
+            "advantages",
+            "logprobs",
+            "target_tokens"
+          ],
+          "tokens_with_nonzero_advantage": 271,
+          "distinct_nonzero_advantages": [
+            -0.223529398
+          ],
+          "shapes_consistent": true
+        },
+        {
+          "model_input_length": 3660,
+          "target_tokens": 3660,
+          "logprobs": 3660,
+          "advantages": 3660,
+          "loss_fn_input_keys": [
+            "advantages",
+            "logprobs",
+            "target_tokens"
+          ],
+          "tokens_with_nonzero_advantage": 1147,
+          "distinct_nonzero_advantages": [
+            0.270588219
+          ],
+          "shapes_consistent": true
+        },
+        {
+          "model_input_length": 3688,
+          "target_tokens": 3688,
+          "logprobs": 3688,
+          "advantages": 3688,
+          "loss_fn_input_keys": [
+            "advantages",
+            "logprobs",
+            "target_tokens"
+          ],
+          "tokens_with_nonzero_advantage": 1152,
+          "distinct_nonzero_advantages": [
+            0.47647059
+          ],
+          "shapes_consistent": true
+        }
+      ],
+      "fake_loss_sum": -2363.9102178812027
+    }
+  ],
+  "optim_step_calls": 1,
+  "optim_step": [
+    {
+      "learning_rate": 0.0001,
+      "beta1": 0.9,
+      "beta2": 0.95,
+      "eps": 1e-08
+    }
+  ],
+  "save_state": [
+    "final"
+  ],
+  "save_weights_for_sampler": [
+    "final"
+  ],
+  "save_weights_and_get_sampling_client_calls": 2,
+  "create_sampling_client": [],
+  "scripted_trajectories": [
+    {
+      "traj": 0,
+      "task": "bookstore",
+      "policy": "gold",
+      "turns": 10
+    },
+    {
+      "traj": 1,
+      "task": "bookstore",
+      "policy": "el_only",
+      "turns": 4
+    },
+    {
+      "traj": 2,
+      "task": "bookstore",
+      "policy": "empty",
+      "turns": 1
+    },
+    {
+      "traj": 3,
+      "task": "bookstore",
+      "policy": "wrong_model",
+      "turns": 9
+    },
+    {
+      "traj": 4,
+      "task": "weather_stations",
+      "policy": "gold",
+      "turns": 9
+    },
+    {
+      "traj": 5,
+      "task": "weather_stations",
+      "policy": "el_only",
+      "turns": 4
+    },
+    {
+      "traj": 6,
+      "task": "weather_stations",
+      "policy": "empty",
+      "turns": 1
+    },
+    {
+      "traj": 7,
+      "task": "weather_stations",
+      "policy": "wrong_model",
+      "turns": 8
+    },
+    {
+      "traj": 8,
+      "task": "warmup",
+      "policy": "gold",
+      "turns": 8
+    },
+    {
+      "traj": 9,
+      "task": "warmup",
+      "policy": "el_only",
+      "turns": 4
+    },
+    {
+      "traj": 10,
+      "task": "warmup",
+      "policy": "empty",
+      "turns": 1
+    },
+    {
+      "traj": 11,
+      "task": "warmup",
+      "policy": "wrong_model",
+      "turns": 7
+    },
+    {
+      "traj": 12,
+      "task": "support_tickets",
+      "policy": "gold",
+      "turns": 10
+    },
+    {
+      "traj": 13,
+      "task": "support_tickets",
+      "policy": "el_only",
+      "turns": 4
+    },
+    {
+      "traj": 14,
+      "task": "support_tickets",
+      "policy": "empty",
+      "turns": 1
+    },
+    {
+      "traj": 15,
+      "task": "support_tickets",
+      "policy": "wrong_model",
+      "turns": 9
+    }
+  ],
+  "termination_checks": [
+    {
+      "zero_reward_on_limit": false,
+      "n_trajectories": 4,
+      "stop_reasons": [
+        "tool_stopped",
+        "tool_stopped",
+        "tool_stopped",
+        "tool_stopped"
+      ],
+      "rewards_before": [
+        0.0,
+        0.3,
+        0.6928571428571428,
+        1.0
+      ],
+      "rewards_after": [
+        0.0,
+        0.3,
+        0.6928571428571428,
+        1.0
+      ]
+    },
+    {
+      "zero_reward_on_limit": false,
+      "n_trajectories": 4,
+      "stop_reasons": [
+        "tool_stopped",
+        "tool_stopped",
+        "tool_stopped",
+        "tool_stopped"
+      ],
+      "rewards_before": [
+        0.0,
+        0.3,
+        1.0,
+        0.7952380952380952
+      ],
+      "rewards_after": [
+        0.0,
+        0.3,
+        1.0,
+        0.7952380952380952
+      ]
+    },
+    {
+      "zero_reward_on_limit": false,
+      "n_trajectories": 4,
+      "stop_reasons": [
+        "tool_stopped",
+        "tool_stopped",
+        "tool_stopped",
+        "tool_stopped"
+      ],
+      "rewards_before": [
+        0.0,
+        0.3,
+        0.36666666666666664,
+        1.0
+      ],
+      "rewards_after": [
+        0.0,
+        0.3,
+        0.36666666666666664,
+        1.0
+      ]
+    },
+    {
+      "zero_reward_on_limit": false,
+      "n_trajectories": 4,
+      "stop_reasons": [
+        "tool_stopped",
+        "tool_stopped",
+        "tool_stopped",
+        "tool_stopped"
+      ],
+      "rewards_before": [
+        0.0,
+        0.3,
+        0.7941176470588235,
+        1.0
+      ],
+      "rewards_after": [
+        0.0,
+        0.3,
+        0.7941176470588235,
+        1.0
+      ]
+    }
+  ]
+}
