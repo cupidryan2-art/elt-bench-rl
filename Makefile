@@ -1,7 +1,9 @@
 SANDBOX_IMAGE ?= elt-rl-sandbox:0.1
+OFFICIAL_IMAGE ?= elt-rl-sandbox-official:0.1
+OFFICIAL_TASK ?= trains
 UV ?= uv
 
-.PHONY: setup lint format test integration tinker-test rl-offline rl-offline-example rl-step sandbox-image ground-truth clean-sandboxes
+.PHONY: setup lint format test integration tinker-test rl-offline rl-offline-example rl-step sandbox-image sandbox-image-official ground-truth clean-sandboxes official-setup official-down airbyte-test snowflake-test
 
 setup:
 	$(UV) sync
@@ -41,9 +43,34 @@ rl-step: sandbox-image
 sandbox-image:
 	docker build -q -t $(SANDBOX_IMAGE) elt_rl/sandbox
 
+# Credentialed-mode sandbox: + Terraform, airbytehq/airbyte 0.6.5 (offline), dbt-snowflake.
+sandbox-image-official: sandbox-image
+	docker build -q -t $(OFFICIAL_IMAGE) elt_rl/sandbox/official
+
+# Phase 4: one official task (default trains) against the local Airbyte (abctl, 1.5.1):
+# download only its data + ground truth, start only its sources (+ a local Postgres
+# test destination), publish its custom connector. Needs Airbyte running.
+official-setup: sandbox-image-official
+	docker build -q -t elt-rl-api:0.1 elt_rl/official/api
+	$(UV) run python -m elt_rl.official fetch $(OFFICIAL_TASK)
+	$(UV) run python -m elt_rl.official up $(OFFICIAL_TASK) --with-postgres-destination
+	$(UV) run python -m elt_rl.official airbyte-setup $(OFFICIAL_TASK)
+
+official-down:
+	$(UV) run python -m elt_rl.official down --with-postgres-destination
+
+# Official task through the real Airbyte into the local Postgres (gold Terraform + dbt).
+airbyte-test: sandbox-image-official
+	$(UV) run pytest -q -m airbyte
+
+# Live Snowflake checks (part B); skipped without config/snowflake.yaml + secrets/.
+snowflake-test:
+	$(UV) run pytest -q -m snowflake
+
 ground-truth: sandbox-image
 	$(UV) run python scripts/build_ground_truth.py
 
 # Remove sandbox containers left behind by a crashed run.
 clean-sandboxes:
 	-docker ps -aq --filter label=elt-rl.sandbox=1 | xargs docker rm -f
+	-docker network ls -q --filter label=elt-rl.network=1 | xargs docker network rm
