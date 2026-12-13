@@ -548,21 +548,20 @@ B6. **Negative controls on Snowflake.** `empty` → 0.0 (10.4 s). `duplicate_syn
    sync) scores 1.0 alone; the combined credit is 0 because credit needs live AND
    replay.
 B7. **Cleanup and cost.** After every run: no `ELTRL_*` database, no `rl_*` Airbyte
-   resource, no sandbox container or internal network. Credits: the service role
-   cannot read `WAREHOUSE_METERING_HISTORY` / `ACCOUNT_USAGE` (needs ACCOUNTADMIN or
-   MONITOR USAGE) and cannot `ALTER WAREHOUSE ... SUSPEND` (needs OPERATE); we did not
-   add those grants, because the agent holds this key. `scripts/snowflake_usage.py`
-   estimates from the service user's own query history (all 1,097 queries since its
-   first login at 14:05 local, including Airbyte's): 8 warehouse running sessions,
-   at most 1,542 s, **≤ 0.43 compute credits** at the X-SMALL rate, plus 0.016
-   cloud-services credits reported. Two surprises: the warehouse reports type and
-   size **`ADAPTIVE`** to the service role (not `X-Small` as the setup SQL requested;
-   auto-suspend is not visible), so Snowflake may bill it differently; and the exact
-   number needs the admin query printed by the script (ACCOUNT_USAGE lags up to ~3 h).
-   This includes everything Phase 4B ran: 8 egress probes, the B2 validation, three
-   gold rollouts (one ended in the OrbStack crash right after its database was
-   created, one completed its episode and replay but lost its report to a bug in the
-   evaluator call, one complete), the two negative controls and the live self-check tests.
+   resource, no sandbox container or internal network. The warehouse reports type and
+   size **`ADAPTIVE`** (Snowflake Adaptive Compute; the account owner confirmed it with
+   `SHOW WAREHOUSES` as ACCOUNTADMIN: no size or auto-suspend setting, maximum query
+   performance level Small, resource monitor `ELT_RL_MONITOR`). It bills per query and
+   costs nothing while idle, so there is nothing to suspend after a run, and an
+   estimate from warehouse uptime does not apply to it. **The authoritative number is
+   `ACCOUNT_USAGE` metering, run by an administrator**: the service role cannot read it
+   (needs ACCOUNTADMIN or MONITOR USAGE), and we did not add that grant, because the
+   agent holds this key. `scripts/snowflake_usage.py` reports what the role can see
+   (1,097 queries in Phase 4B, 257 on the warehouse, 0.016 cloud-services credits) and
+   prints the admin query. Phase 4B ran 8 egress probes, the B2 validation, three gold
+   rollouts (one ended in the OrbStack crash right after its database was created, one
+   completed its episode and replay but lost its report to a bug in the evaluator
+   call, one complete), the two negative controls and the live self-check tests.
 B8. **Shared-key risk: design only, not implemented** (next subsection).
 B9. **One command for graders.** `make official-rollout`: `official-setup` (fetch,
    sources, connector), `snowflake-egress` (writes the account's extra hosts),
@@ -682,10 +681,9 @@ removes the issue for the agent, because the key leaves the sandbox.
 
 ### Deviations from the Phase 4B spec
 
-* **Warehouse not suspended by us, credits estimated, not metered**: the service role
-  lacks OPERATE and MONITOR USAGE (B7); the admin query is in
-  `docs/examples/official_trains_rollout/snowflake_usage.json`.
-* **The warehouse is `ADAPTIVE`**, not X-SMALL, as far as the service role can see.
+* **Compute credits not metered by us**: only an administrator can (B7).
+* **The warehouse is `ADAPTIVE`**, not the classic X-SMALL the setup SQL asks for
+  (account behaviour; the env works with either).
 * **Hidden replay skipped** for `trains` (B3).
 * **Official evaluator dependencies**: its `requirements.txt` minus the Databricks and
   Redshift drivers, in a separate venv; the scripts themselves unchanged.
@@ -720,3 +718,23 @@ removes the issue for the agent, because the key leaves the sandbox.
 * Since then: no ground-truth file was opened in a terminal or editor during
   Phase 4B; the secret scan (self-checks) also looks for ground-truth values in git
   history and in `docs/examples/`, comparing in memory without printing them.
+
+## Phase 5 decisions (efficiency)
+
+Measurements, options and the correctness arguments are in
+[efficiency.md](efficiency.md).
+
+P5-1. **Skip the replays of a live grade of 0.** `combine` only removes credit, so the
+   reward is identical. Flag: `skip_replay_when_live_zero`.
+P5-2. **EL cache: local loader only, off by default.** It saves milliseconds locally. For
+   Snowflake it would be writable with the key the sandbox holds, and Terraform cannot
+   be keyed by its text.
+P5-3. **Airbyte: two connections of a sync run concurrently; jobs are polled every 1 s.**
+   A failed call cancels the jobs it started.
+
+### Test changes required by Phase 5
+
+* `test_offline_rl.py`: a trajectory has replay rewards unless its live grade is 0, in
+  which case it carries `replay/skipped_live_zero`.
+* New: `tests/test_el_cache.py`, `tests/integration/test_efficiency_env.py`, three tests
+  for job concurrency in `tests/test_airbyte_backend.py`.

@@ -1,0 +1,131 @@
+{
+  "what": "gold Terraform for trains through Airbyte 1.5.1 into the local Postgres, scripts/validate_official_trains.py, alternating before/after, 2026-12-13",
+  "runs": [
+    {
+      "pair": 1,
+      "config": "before",
+      "job_concurrency": 1,
+      "poll_s": 3.0,
+      "sync_s": 116.4,
+      "terraform_apply_s": 15.4,
+      "total_s": 141.4,
+      "reward": 1.0,
+      "airbyte_leftovers": 0,
+      "jobs_start_duration": [
+        [
+          "07:59:25",
+          "PT55S"
+        ],
+        [
+          "08:00:20",
+          "PT1M"
+        ]
+      ]
+    },
+    {
+      "pair": 1,
+      "config": "after",
+      "job_concurrency": 2,
+      "poll_s": 1.0,
+      "sync_s": 77.5,
+      "terraform_apply_s": 10.2,
+      "total_s": 91.4,
+      "reward": 1.0,
+      "airbyte_leftovers": 0,
+      "jobs_start_duration": [
+        [
+          "08:01:41",
+          "PT1M"
+        ],
+        [
+          "08:01:41",
+          "PT1M16S"
+        ]
+      ]
+    },
+    {
+      "pair": 2,
+      "config": "before",
+      "job_concurrency": 1,
+      "poll_s": 3.0,
+      "sync_s": 91.2,
+      "terraform_apply_s": 9.8,
+      "total_s": 104.7,
+      "reward": 1.0,
+      "airbyte_leftovers": 0,
+      "jobs_start_duration": [
+        [
+          "08:03:12",
+          "PT28S"
+        ],
+        [
+          "08:03:43",
+          "PT58S"
+        ]
+      ]
+    },
+    {
+      "pair": 2,
+      "config": "after",
+      "job_concurrency": 2,
+      "poll_s": 1.0,
+      "sync_s": 75.4,
+      "terraform_apply_s": 9.7,
+      "total_s": 89.7,
+      "reward": 1.0,
+      "airbyte_leftovers": 0,
+      "jobs_start_duration": [
+        [
+          "08:04:57",
+          "PT39S"
+        ],
+        [
+          "08:04:57",
+          "PT1M15S"
+        ]
+      ]
+    },
+    {
+      "pair": 3,
+      "config": "before",
+      "job_concurrency": 1,
+      "poll_s": 3.0,
+      "sync_s": 75.9,
+      "terraform_apply_s": 10.0,
+      "total_s": 90.1,
+      "reward": 1.0,
+      "airbyte_leftovers": 0,
+      "jobs_start_duration": [
+        [
+          "08:06:28",
+          "PT31S"
+        ],
+        [
+          "08:07:01",
+          "PT40S"
+        ]
+      ]
+    },
+    {
+      "pair": 3,
+      "config": "after",
+      "job_concurrency": 2,
+      "poll_s": 1.0,
+      "sync_s": 72.8,
+      "terraform_apply_s": 8.1,
+      "total_s": 85.3,
+      "reward": 1.0,
+      "airbyte_leftovers": 0,
+      "jobs_start_duration": [
+        [
+          "08:07:57",
+          "PT49S"
+        ],
+        [
+          "08:07:57",
+          "PT1M12S"
+        ]
+      ]
+    }
+  ]
+}

@@ -1,38 +1,62 @@
 # elt-bench-rl
 
-A Tinker RLVR recipe for [ELT-Bench](https://github.com/uiuc-kang-lab/ELT-Bench), built on
-[tinker-cookbook](https://github.com/thinking-machines-lab/tinker-cookbook) (pinned to
-`024e8db6`). An LLM agent gets an ELT-Bench task (sources, target data models), loads the
-sources into a warehouse, builds the models with dbt inside a sandbox, and is rewarded by
-executing checks against the final warehouse state.
+[ELT-Bench](https://github.com/uiuc-kang-lab/ELT-Bench) as a reinforcement-learning
+environment on [tinker-cookbook](https://github.com/thinking-machines-lab/tinker-cookbook)
+(pinned to `024e8db6`). An LLM agent gets a task (source tables, data models described in
+words), loads the sources into a warehouse, builds the models with dbt inside a sandbox,
+and is rewarded by executing checks against the final warehouse state: the raw content,
+every model, and a re-run of only what it submitted. It runs without any credentials
+(DuckDB, a local loader, scripted policies) and, for the official task `trains`, with
+Snowflake and Airbyte 1.5.1.
 
-Phase 1 built the reusable core plus a **credential-free** local mode: DuckDB as the
-warehouse, a small local loader instead of Airbyte, scripted (no-LLM) policies. Phase 2
-(this state) hardens the reward against hacking: read-only raw zone with content checks,
-replay of the submitted pipeline, replay on hidden perturbed data, freeze-on-submit,
-grading of every trajectory however it ended, and adversarial scripted policies that
-prove each defense. Phase 3 hooks the environment to Tinker (`elt_rl/train.py`: budget
-guard, termination-policy assertion, health metrics, transcripts, infra-error
-handling, a `warmup` toy task). The RL step is verified offline against a fake Tinker
-service (`make rl-offline`), and graders can run it live with one command (`make rl-step`).
-See [docs/rl_run.md](docs/rl_run.md).
+## Status of the grading criteria
 
-Phase 4 targets criterion (2): a credentialed rollout on the official ELT-Bench task
-`trains`, with Snowflake as the warehouse and Airbyte 1.5.1 as the EL backend. Part A
-built everything that needs no Snowflake credentials: `AirbyteBackend` (Terraform in the
-agent's workdir + syncs through the Airbyte API), `SnowflakeAdapter` (key-pair service
-user), an egress allowlist for credentialed sandboxes (internal Docker network +
-allowlisting proxy), the `trains` sources and a hand-written gold solution. Part B (this
-state) ran it live: the sandbox reaches Snowflake only through the proxy (with
-certificate revocation checks on), Airbyte loads into a per-rollout Snowflake database,
-the env replays the submitted Terraform + dbt through Airbyte, and the scripted gold
-rollout on `trains` scores 1.0, confirmed by ELT-Bench's own evaluator (stage 1 + 2
-pass). See [Reproducing criterion (2)](#reproducing-criterion-2-a-credentialed-rollout-on-trains)
-and the [evidence](docs/examples/official_trains_rollout/README.md).
+| criterion | status | evidence | command |
+|---|---|---|---|
+| 1. credential-free local integration test | **done**: real sandboxes, dbt and grader on 4 toy tasks, with adversarial policies | [tests/integration/](tests/integration/), [reward_hacking.md](docs/reward_hacking.md) | `make integration` |
+| 2. credentialed rollout on an official ELT-Bench task | **done with a scripted policy**: `trains` on Snowflake through Airbyte, reward 1.0, ELT-Bench's own evaluator passes stage 1 and 2. No model rollout was run; hidden-data replay is skipped on official tasks | [official_trains_rollout/](docs/examples/official_trains_rollout/README.md) | `make official-rollout` (your Snowflake account, [steps](#reproducing-criterion-2-a-credentialed-rollout-on-trains)) |
+| 3. one Tinker RL step with execution-derived rewards | **implemented, verified offline only** (fake Tinker service). Not run live: the free tier needs a $10 prepaid balance; our one live call got HTTP 402 | [offline_rl_step/](docs/examples/offline_rl_step/README.md), [rl_run.md](docs/rl_run.md) | `make rl-offline` (no key); `make rl-step` (your key) |
 
-Background and repo findings: [docs/phase0_recon.md](docs/phase0_recon.md). Decisions:
-[docs/design_notes.md](docs/design_notes.md). Loopholes and defenses:
-[docs/reward_hacking.md](docs/reward_hacking.md).
+Open risk for criterion 2: in credentialed mode the sandbox holds a Snowflake key shared
+by all rollouts ([reward_hacking.md](docs/reward_hacking.md) row 17), so run those
+rollouts one at a time.
+
+## Quickstart: credential-free test
+
+Needs Docker (OrbStack works), [uv](https://docs.astral.sh/uv/), `git` and `make`, and
+network access for the first build. No accounts or keys.
+
+```bash
+git clone https://github.com/cupidryan2-art/elt-bench-rl.git
+```
+
+```bash
+cd elt-bench-rl
+```
+
+```bash
+uv sync
+```
+
+```bash
+make integration
+```
+
+Expected: `55 passed, 1 skipped` (the skipped test needs a local Airbyte). From a fresh
+clone this took 9 minutes on our laptop while other programs were running, and under 4
+minutes in an existing checkout.
+
+## Documentation
+
+| document | what is in it |
+|---|---|
+| [docs/design_doc.md](docs/design_doc.md) | the design in about four pages: start here |
+| [docs/efficiency.md](docs/efficiency.md) | where rollout time goes and what was made faster |
+| [docs/reward_hacking.md](docs/reward_hacking.md) | loopholes, defenses, tests and remaining risks |
+| [docs/rl_run.md](docs/rl_run.md) | the Tinker RL step: how to run it, what is verified |
+| [docs/examples/](docs/examples/) | recorded evidence: the `trains` rollout and the offline RL step |
+| [docs/design_notes.md](docs/design_notes.md) | every decision with its reason |
+| [docs/phase0_recon.md](docs/phase0_recon.md) | what was found in ELT-Bench and the cookbook before building |
 
 ## Architecture
 
@@ -71,18 +95,18 @@ Background and repo findings: [docs/phase0_recon.md](docs/phase0_recon.md). Deci
  scripts/scripted_rollout.py: drives the message-level env with scripted messages
 ```
 
-Package layout (`elt_rl/`): `tasks/` (bundle loader), `toy_tasks/` (4 synthetic tasks),
-`destinations/` (adapter interface, DuckDB, Snowflake, local Postgres test destination,
-SQL guard, normalized fingerprint), `el_backends/` (interface, local loader, Airbyte +
-API client), `sandbox/` (Dockerfiles + `LocalDockerSandbox` + egress gateway/proxy),
-`tools.py`, `grader.py`, `hidden_data.py`, `health.py`, `prompts.py`, `env.py`,
-`scripted.py`; Phase 3: `train.py` (CLI for R0–R2, `step`, `offline`), `budget.py` +
-`configs/tinker_prices.yaml` (cost guard), `tinker_setup.py` (key from `.env`, 402 stop,
-preflight), `transcripts.py`, `fake_tinker.py` (fake service for the offline run);
-Phase 4: `official/` (single-task fetch, source services, Airbyte connector setup,
-validation, Snowflake keygen, egress host discovery, the official evaluator runner) and
-`official_gold/trains/` (gold Terraform + dbt); `scripts/official_rollout.py` (scripted
-rollout on an official task through the full env).
+Package layout (`elt_rl/`):
+
+| path | content |
+|---|---|
+| `tasks/`, `toy_tasks/` | bundle loader; 4 synthetic tasks in ELT-Bench format |
+| `destinations/` | adapter interface, DuckDB, Snowflake, a Postgres test destination, SQL guard, fingerprint |
+| `el_backends/`, `el_cache.py` | interface, local loader, Airbyte + API client; replay-only EL cache |
+| `sandbox/` | Dockerfiles, `LocalDockerSandbox`, egress gateway and proxy |
+| `env.py`, `tools.py`, `prompts.py`, `scripted.py` | cookbook env, the six tools, prompts, scripted policies |
+| `grader.py`, `hidden_data.py`, `health.py` | execution-based reward, perturbed data, health metrics |
+| `train.py`, `budget.py`, `tinker_setup.py`, `transcripts.py`, `fake_tinker.py` | RL step CLI, cost guard, key and 402 stop, transcripts, fake Tinker |
+| `official/`, `official_gold/trains/` | official task setup, egress discovery, official evaluator runner; gold Terraform + dbt |
 
 In credentialed mode (`el_backend = "airbyte"`, `destination = "snowflake"`) the sandbox
 is on an internal Docker network whose only way out is an allowlisting proxy (Snowflake
@@ -95,38 +119,8 @@ source tables whose raw table has the right content (row count + content fingerp
 T_model = fraction of models fully correct, T_col = fraction of ground-truth columns
 correct. Each credit must hold in the live state, the replay and (toy tasks) the hidden
 replay. Episodes that end without `submit` get the grade minus 0.1. Normalization rules
-are in [elt_rl/grader.py](elt_rl/grader.py); they are stricter than the official evaluator.
-
-## Quickstart: credential-free integration test
-
-Needs Docker (OrbStack works), [uv](https://docs.astral.sh/uv/) and `make`. No credentials.
-
-```bash
-git clone <this repo> elt-bench-rl && cd elt-bench-rl
-```
-
-```bash
-uv sync
-```
-
-```bash
-make integration
-```
-
-`make integration` builds the sandbox image (`make sandbox-image`) and runs
-`pytest -m integration` (46 tests, about 3 minutes: every rollout is also replayed). To watch
-single rollouts, including the adversarial policies:
-
-```bash
-uv run python scripts/scripted_rollout.py --task all --policy all --max-turns 25 --command-timeout 15
-```
-
-Measurements: `scripts/measure_sandbox_memory.py` (peak memory of a gold rollout's
-sandbox) and `scripts/time_grading.py` (grading time: live / + replay / + hidden).
-
-Other targets: `make test` (unit tests, no Docker), `make lint` (ruff + format check),
-`make ground-truth` (rebuild toy ground truth by running the gold solutions),
-`make clean-sandboxes` (remove containers left by a crashed run).
+are in [elt_rl/grader.py](elt_rl/grader.py); they are stricter than the official evaluator. When the live
+grade is 0 the replays are skipped, because they can only remove credit.
 
 ## Reproducing criterion (3): one Tinker RL step
 
@@ -178,35 +172,77 @@ Details, the separate R0 / R1 / R2 commands and the full status table:
 [docs/rl_run.md](docs/rl_run.md). `make tinker-test` runs the live checks (skipped
 without a key). `make test`, `make integration` and `make rl-offline` never need the key.
 
-## How to add a new warehouse
+## Reproducing criterion (2): a credentialed rollout on `trains`
 
-Implement `elt_rl.destinations.base.DestinationAdapter` and register it in
-`elt_rl.env.make_adapter`:
-
-| method | what it must do |
-|---|---|
-| `create_namespace(rollout_id)` / `drop_namespace(ns)` | private raw + models schema per rollout; drop is idempotent |
-| `namespace_for(rollout_id)`, `list_namespaces()` | rebuild handles; list live namespaces (leak checks, `cleanup()`) |
-| `list_tables`, `row_count`, `fetch_table` | host-side inspection used by the grader (case-insensitive names; `None` if missing) |
-| `run_readonly_sql(ns, sql, max_rows, timeout_s)` | agent `sql_query`: call `check_readonly_sql(dialect=...)`, then run on a read-only, namespace-scoped connection |
-| `dbt_profile_for(ns)` | `profiles.yml` content for profile `elt` writing to the models schema |
-| `render_task_config(config, ns)` | point config.yaml's destination block at the namespace |
-| `sandbox_mounts(ns)` | host paths the sandbox needs, read-only only (DuckDB: its raw folder; cloud warehouses: none) |
-| `sandbox_state_dir` / `sandbox_state_names` / `initial_sandbox_state` / `store_sandbox_state` | warehouse files that live in a sandbox tmpfs and are snapshotted to the host (DuckDB models db; cloud warehouses: none) |
-| `table_fingerprint(ns, schema, table)` | order-insensitive content fingerprint for the EL check (`NotImplementedError` = counts only) |
-| `sandbox_files(ns)` / `egress_hosts()` | files written into `/workspace` at start (never artifacts; Snowflake: the key file) / `host:port` the credentialed sandbox may reach |
-| `airbyte_destination(ns)` | Airbyte destination definition id + configuration loading into the namespace (Airbyte backend) |
-| `connect_for_load(ns)` / `load_session(ns)` | writable host connection / EL session (DuckDB: copy-on-write of the raw db) |
-
-Also set `name` and `sql_dialect` (a sqlglot dialect). `PostgresAdapter` is the shortest
-complete example of a server warehouse, `SnowflakeAdapter` of a cloud one. The EL side has
-the same pattern (`ExtractLoadBackend`: `LocalLoaderBackend`, `AirbyteBackend`).
-
-## Official task `trains` (Airbyte + Snowflake, Phase 4)
-
-Part A needs Docker with about 5 GiB of free RAM for Airbyte, about 25 GiB of free disk,
+You need: Docker with ~5 GiB free RAM for Airbyte and ~25 GiB disk, `uv`, `make`,
 [abctl](https://docs.airbyte.com/platform/using-airbyte/getting-started/oss-quickstart)
-0.30.x and no credentials. Airbyte is pinned to the version ELT-Bench expects:
+0.30.x, and a Snowflake account where you can run SQL as `ACCOUNTADMIN` (a trial
+account works). No password is stored anywhere: the env logs in as a key-pair
+`TYPE = SERVICE` user that the setup SQL creates.
+
+1. Airbyte at the version ELT-Bench pins (once, ~10 min):
+
+   ```bash
+   abctl local install --chart-version 1.5.1 --no-browser
+   ```
+
+   then store its credentials (`abctl local credentials`) in `secrets/airbyte.json`
+   as `{"url": "http://localhost:8000", "email": "...", "password": "..."}`.
+
+2. Your own key pair and setup SQL (prints only the public key's fingerprint):
+
+   ```bash
+   make snowflake-keygen
+   ```
+
+3. In Snowsight, open a SQL worksheet as `ACCOUNTADMIN`, paste the generated
+   `setup/snowflake_setup.sql` and click **Run all**. It creates only `ELT_RL_ROLE`,
+   the X-SMALL warehouse `ELT_RL_WH` (`AUTO_SUSPEND = 60`), the resource monitor
+   `ELT_RL_MONITOR` (5 credits/month) and the service user `ELT_RL_SVC`. Either a classic
+   X-SMALL warehouse or an adaptive one works (on accounts where `ELT_RL_WH` comes out as
+   `ADAPTIVE`, it bills per query and costs nothing while idle). Check that
+   `DESC USER ELT_RL_SVC` shows the `RSA_PUBLIC_KEY_FP` printed in step 2.
+
+4. Put your account identifier (`ORGNAME-ACCOUNTNAME`, last row of the setup SQL's
+   output) into `config/snowflake.yaml` as `account:`. Nothing else.
+
+5. One command for the rest:
+
+   ```bash
+   make official-rollout
+   ```
+
+   It fetches only `trains` (~95 KB + its ground truth, host-only), starts its two
+   sources, publishes the custom connector, finds the extra egress hosts your
+   account needs (`make snowflake-egress`: CRL distribution points and the result
+   stage for your cloud / region, written to `config/snowflake.yaml`), runs the
+   scripted gold rollout through the full env with ELT-Bench's own evaluator on the
+   final state, and cleans up. If `TINKER_API_KEY` is in `.env`, it then runs one
+   model rollout (R1, sampling only) on `trains` with the free-tier model
+   (`make official-agent-rollout`).
+
+Expected: reward 1.0, official stage 1 and stage 2 pass, no `ELTRL_*` database and
+no `rl_*` Airbyte resource left. Output: `runs/phase4b/trains_gold.json`. Runtime
+about 10 minutes after the Airbyte install (the gold rollout itself ≈ 5 min, three
+quarters of it Airbyte jobs, measured before the sync was made concurrent;
+[efficiency.md](docs/efficiency.md)). Snowflake cost is small (one task of 83 rows); the
+billed number is `ACCOUNT_USAGE` metering, run by an administrator
+(`scripts/snowflake_usage.py` prints the query).
+
+Optional checks: `make snowflake-test` (live adapter + sandbox-through-proxy test),
+`uv run python scripts/official_rollout.py --policy empty,duplicate_sync` (negative
+controls), `uv run python scripts/validate_official_trains.py --destination snowflake`
+(Airbyte → Snowflake EL + gold dbt without the env). Stop everything with
+`make official-down` and `docker stop airbyte-abctl-control-plane`; afterwards you may
+`DROP USER ELT_RL_SVC; DROP WAREHOUSE ELT_RL_WH; DROP ROLE ELT_RL_ROLE;
+DROP RESOURCE MONITOR ELT_RL_MONITOR;` as `ACCOUNTADMIN`.
+
+## Official task `trains` (Airbyte + Snowflake)
+
+The Airbyte part (no credentials, a local Postgres as the warehouse) needs Docker with
+about 5 GiB of free RAM for Airbyte, about 25 GiB of free disk,
+[abctl](https://docs.airbyte.com/platform/using-airbyte/getting-started/oss-quickstart)
+0.30.x. Airbyte is pinned to the version ELT-Bench expects:
 
 ```bash
 abctl local install --chart-version 1.5.1 --no-browser
@@ -241,76 +277,52 @@ Snowflake: see the next section. `make snowflake-keygen` writes an RSA key pair 
 `secrets/` (gitignored, never printed), `setup/snowflake_setup.sql` and
 `config/snowflake.yaml`.
 
-## Reproducing criterion (2): a credentialed rollout on `trains`
+## How to add a new warehouse
 
-You need: Docker with ~5 GiB free RAM for Airbyte and ~25 GiB disk, `uv`, `make`,
-[abctl](https://docs.airbyte.com/platform/using-airbyte/getting-started/oss-quickstart)
-0.30.x, and a Snowflake account where you can run SQL as `ACCOUNTADMIN` (a trial
-account works). No password is stored anywhere: the env logs in as a key-pair
-`TYPE = SERVICE` user that the setup SQL creates.
+Implement `elt_rl.destinations.base.DestinationAdapter` and register it in
+`elt_rl.env.make_adapter`:
 
-1. Airbyte at the version ELT-Bench pins (once, ~10 min):
+| method | what it must do |
+|---|---|
+| `create_namespace(rollout_id)` / `drop_namespace(ns)` | private raw + models schema per rollout; drop is idempotent |
+| `namespace_for(rollout_id)`, `list_namespaces()` | rebuild handles; list live namespaces (leak checks, `cleanup()`) |
+| `list_tables`, `row_count`, `fetch_table` | host-side inspection used by the grader (case-insensitive names; `None` if missing) |
+| `run_readonly_sql(ns, sql, max_rows, timeout_s)` | agent `sql_query`: call `check_readonly_sql(dialect=...)`, then run on a read-only, namespace-scoped connection |
+| `dbt_profile_for(ns)` | `profiles.yml` content for profile `elt` writing to the models schema |
+| `render_task_config(config, ns)` | point config.yaml's destination block at the namespace |
+| `sandbox_mounts(ns)` | host paths the sandbox needs, read-only only (DuckDB: its raw folder; cloud warehouses: none) |
+| `sandbox_state_dir` / `sandbox_state_names` / `initial_sandbox_state` / `store_sandbox_state` | warehouse files that live in a sandbox tmpfs and are snapshotted to the host (DuckDB models db; cloud warehouses: none) |
+| `table_fingerprint(ns, schema, table)` | order-insensitive content fingerprint for the EL check (`NotImplementedError` = counts only) |
+| `sandbox_files(ns)` / `egress_hosts()` | files written into `/workspace` at start (never artifacts; Snowflake: the key file) / `host:port` the credentialed sandbox may reach |
+| `airbyte_destination(ns)` | Airbyte destination definition id + configuration loading into the namespace (Airbyte backend) |
+| `connect_for_load(ns)` / `load_session(ns)` | writable host connection / EL session (DuckDB: copy-on-write of the raw db) |
 
-   ```bash
-   abctl local install --chart-version 1.5.1 --no-browser
-   ```
+Also set `name` and `sql_dialect` (a sqlglot dialect). `PostgresAdapter` is the shortest
+complete example of a server warehouse, `SnowflakeAdapter` of a cloud one. The EL side has
+the same pattern (`ExtractLoadBackend`: `LocalLoaderBackend`, `AirbyteBackend`).
 
-   then store its credentials (`abctl local credentials`) in `secrets/airbyte.json`
-   as `{"url": "http://localhost:8000", "email": "...", "password": "..."}`.
+## Other targets
 
-2. Your own key pair and setup SQL (prints only the public key's fingerprint):
+`make test` (unit tests, no Docker), `make lint` (ruff + format check), `make ground-truth`
+(rebuild toy ground truth by running the gold solutions), `make clean-sandboxes` (remove
+containers left by a crashed run). Scripted policies one by one, including the
+adversarial ones:
 
-   ```bash
-   make snowflake-keygen
-   ```
+```bash
+uv run python scripts/scripted_rollout.py --task all --policy all --max-turns 25 --command-timeout 15
+```
 
-3. In Snowsight, open a SQL worksheet as `ACCOUNTADMIN`, paste the generated
-   `setup/snowflake_setup.sql` and click **Run all**. It creates only `ELT_RL_ROLE`,
-   the X-SMALL warehouse `ELT_RL_WH` (`AUTO_SUSPEND = 60`), the resource monitor
-   `ELT_RL_MONITOR` (5 credits/month) and the service user `ELT_RL_SVC`. Check that
-   `DESC USER ELT_RL_SVC` shows the `RSA_PUBLIC_KEY_FP` printed in step 2.
+Measurements: `scripts/measure_sandbox_memory.py` (peak sandbox memory) and
+`scripts/time_grading.py` (grading time by stage, with and without the EL cache).
 
-4. Put your account identifier (`ORGNAME-ACCOUNTNAME`, last row of the setup SQL's
-   output) into `config/snowflake.yaml` as `account:`. Nothing else.
+## Licenses
 
-5. One command for the rest:
-
-   ```bash
-   make official-rollout
-   ```
-
-   It fetches only `trains` (~95 KB + its ground truth, host-only), starts its two
-   sources, publishes the custom connector, finds the extra egress hosts your
-   account needs (`make snowflake-egress`: CRL distribution points and the result
-   stage for your cloud / region, written to `config/snowflake.yaml`), runs the
-   scripted gold rollout through the full env with ELT-Bench's own evaluator on the
-   final state, and cleans up. If `TINKER_API_KEY` is in `.env`, it then runs one
-   model rollout (R1, sampling only) on `trains` with the free-tier model
-   (`make official-agent-rollout`).
-
-Expected: reward 1.0, official stage 1 and stage 2 pass, no `ELTRL_*` database and
-no `rl_*` Airbyte resource left. Output: `runs/phase4b/trains_gold.json`. Runtime
-about 10 minutes after the Airbyte install (the gold rollout itself ≈ 5 min, three
-quarters of it Airbyte jobs); Snowflake cost well under 0.1 credits per gold rollout
-(≈ 5 min of an X-SMALL warehouse at 1 credit/h; all of Phase 4B, ~10 rollouts and
-probes, self-checks included, stayed ≤ 0.43 credits by our estimate).
-
-Optional checks: `make snowflake-test` (live adapter + sandbox-through-proxy test),
-`uv run python scripts/official_rollout.py --policy empty,duplicate_sync` (negative
-controls), `uv run python scripts/validate_official_trains.py --destination snowflake`
-(Airbyte → Snowflake EL + gold dbt without the env). Stop everything with
-`make official-down` and `docker stop airbyte-abctl-control-plane`; afterwards you may
-`DROP USER ELT_RL_SVC; DROP WAREHOUSE ELT_RL_WH; DROP ROLE ELT_RL_ROLE;
-DROP RESOURCE MONITOR ELT_RL_MONITOR;` as `ACCOUNTADMIN`.
-
-## Status of the grading criteria
-
-| criterion | status | what was run | evidence | reproduce |
-|---|---|---|---|---|
-| 1. credential-free local integration test | **done** | DuckDB + local loader + Docker sandbox with scripted policies on 4 toy tasks; Phase 2 added replay, hidden-data replay, freeze-on-submit and 8 adversarial policies with reward bounds | `make integration` (all pass), [docs/reward_hacking.md](docs/reward_hacking.md) | `make integration` (no credentials, ~3 min) |
-| 2. credentialed rollout on an official ELT-Bench task | **done (scripted gold policy); model rollout ready, not run** | `trains` on Snowflake through Airbyte 1.5.1: sandbox → Snowflake only through the egress proxy; scripted gold rollout through the full env, reward **1.0** (EL 2/2, 7/7 columns, live = replay), 13 turns, 290 s; ELT-Bench's own evaluator on the final state: stage 1 + stage 2 **pass**; negative controls `empty` 0.0, `duplicate_sync` 0.0; cleanup verified; ≤ 0.43 credits for all of Phase 4B (estimate). Not run: hidden-data replay for `trains` (skipped, reason in design_notes B3) and a model rollout (no Tinker calls in this phase) | [docs/examples/official_trains_rollout/](docs/examples/official_trains_rollout/README.md), [design_notes Phase 4B](docs/design_notes.md#phase-4b-decisions-credentialed-rollout-on-trains-graded-on-snowflake) | [Reproducing criterion (2)](#reproducing-criterion-2-a-credentialed-rollout-on-trains): `make official-rollout` with your own Snowflake account (model rollout included if `TINKER_API_KEY` is set) |
-| 3. one Tinker RL step with execution-derived rewards | **implemented; verified offline, not run live** | `make rl-step` runs the cookbook's `rl.train.main` with our dataset: rewards from `compute_group_rewards` (live + replay + hidden grading), our termination policy (asserted), health metrics, transcripts, one `optim_step`, a checkpoint. `make rl-offline` runs that same path against a fake Tinker service and checks every step. Not run live: the free tier needs a positive prepaid balance (minimum top-up $10), which we chose not to pay; our only live call got HTTP 402 and cost $0 | [docs/examples/offline_rl_step/](docs/examples/offline_rl_step/README.md), [docs/rl_run.md](docs/rl_run.md) | `make rl-offline` (no key); `make rl-step` (own key) |
-
-Known open risk for criterion (2): the credentialed sandbox holds a key shared by all
-rollouts (reward_hacking row 17); the fix (host-side dbt runner, per-rollout roles) is
-designed in design_notes B8, not implemented.
+The code in this repository is MIT ([LICENSE](LICENSE)), with one exception:
+[elt_rl/official/airbyte_setup.py](elt_rl/official/airbyte_setup.py) is adapted from an
+ELT-Bench setup script and stays under CC BY-SA 4.0. ELT-Bench is published under
+[CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/); its data, ground truth,
+sources and evaluator are **downloaded or copied from your own checkout at setup time and
+are not redistributed here**. Short quotations of ELT-Bench files (in
+[docs/phase0_recon.md](docs/phase0_recon.md),
+[elt_rl/official_gold/trains/](elt_rl/official_gold/trains/README.md) and the recorded
+`trains` reports under [docs/examples/](docs/examples/)) remain under CC BY-SA 4.0. tinker-cookbook (Apache-2.0) is installed as a dependency.

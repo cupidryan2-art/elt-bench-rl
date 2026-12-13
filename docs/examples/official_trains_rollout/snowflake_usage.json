@@ -6,12 +6,9 @@
   "warehouse_sizes_seen": [
     "ADAPTIVE"
   ],
-  "running_sessions": 8,
-  "estimated_running_seconds": 1542.0,
-  "estimated_compute_credits": 0.4283,
   "cloud_services_credits_reported": 0.016187,
   "first_query": "2026-12-12 22:05:20.671000-08:00",
   "last_query": "2026-12-12 23:02:04.959000-08:00",
-  "note": "upper-bound estimate from query history at 1 credit/hour (X-SMALL rate; an ADAPTIVE warehouse is billed by Snowflake differently); billed numbers: see admin_query",
+  "note": "adaptive warehouse: billed per query, so no estimate from warehouse uptime (an earlier version of this file had one; removed in Phase 5); billed credits: run admin_query as an administrator",
   "admin_query": "-- as ACCOUNTADMIN (ACCOUNT_USAGE lags up to ~3 h):\nSELECT DATE_TRUNC('hour', start_time) AS hour, SUM(credits_used) AS credits,\n       SUM(credits_used_compute) AS compute, SUM(credits_used_cloud_services) AS cloud\nFROM SNOWFLAKE.ACCOUNT_USAGE.WAREHOUSE_METERING_HISTORY\nWHERE warehouse_name = 'ELT_RL_WH' GROUP BY 1 ORDER BY 1;\n-- or, without the lag:\nSELECT * FROM TABLE(INFORMATION_SCHEMA.WAREHOUSE_METERING_HISTORY(\n  DATEADD('day', -2, CURRENT_TIMESTAMP()), CURRENT_TIMESTAMP(), 'ELT_RL_WH'));"
 }

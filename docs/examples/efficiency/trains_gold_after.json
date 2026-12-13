@@ -1,0 +1,148 @@
+{
+  "task": "trains",
+  "policy": "gold",
+  "destination": "snowflake",
+  "el_backend": "airbyte 1.5.1",
+  "rollout_id": "<rollout id>",
+  "turns": 13,
+  "termination": "tool_stopped",
+  "steps": [
+    {
+      "step": "bash: explore",
+      "seconds": 0.06
+    },
+    {
+      "step": "bash: terraform apply",
+      "seconds": 13.45
+    },
+    {
+      "step": "run_sync",
+      "seconds": 79.62
+    },
+    {
+      "step": "sql_query",
+      "seconds": 0.79
+    },
+    {
+      "step": "bash: dbt run",
+      "seconds": 5.83
+    },
+    {
+      "step": "submit",
+      "seconds": 0.29
+    }
+  ],
+  "files_written": 7,
+  "reward": 1.0,
+  "breakdown": {
+    "reward": 1.0,
+    "grade": 1.0,
+    "el": 1.0,
+    "t_model": 1.0,
+    "t_col": 1.0,
+    "live/reward": 1.0,
+    "replay/reward": 1.0,
+    "replay_mismatch": 0.0,
+    "official_style/task_success": 1.0,
+    "official_style/stage1_success": 1.0,
+    "official_style/models_passed_frac": 1.0,
+    "replay/el": 1.0,
+    "replay/t_model": 1.0,
+    "live/el": 1.0,
+    "live/t_model": 1.0,
+    "penalty/no_submit": 0.0,
+    "hidden_replay/ran": 0.0,
+    "hidden_replay/skipped": 1.0,
+    "el/cars": 1.0,
+    "el/train": 1.0,
+    "model/trains/exists": 1.0,
+    "model/trains/correct": 1.0,
+    "model/trains/col_frac": 1.0,
+    "model/trains/live_correct": 1.0
+  },
+  "el_tables": {
+    "cars": true,
+    "train": true
+  },
+  "models": {
+    "trains": {
+      "correct": true,
+      "columns": {
+        "TRAIN_ID": true,
+        "DIRECTION": true,
+        "RUN_EAST_AND_HAS_LESS_THAN_4_CARS": true,
+        "HAS_MORE_THAN_2_LONG_CARS": true,
+        "HAS_DOUBLE_SIDED_CARS_IN_3RD_POSITION": true,
+        "HAS_RECTANGULAR_SHAPED_HEAD_CARS": true,
+        "NUMBER_OF_OPEN_ROOF_CAR": true
+      }
+    }
+  },
+  "grading_times": {
+    "replay/time_namespace_s": 0.62,
+    "replay/time_sandbox_s": 0.89,
+    "replay/time_el_apply_s": 10.0,
+    "replay/time_el_sync_s": 69.95,
+    "replay/time_dbt_s": 5.25,
+    "replay/time_grade_s": 3.49,
+    "replay/time_cleanup_s": 0.99,
+    "replay/time_s": 91.6,
+    "time/freeze_s": 0.28,
+    "time/grade_live_s": 5.18,
+    "time/replays_s": 91.61,
+    "time/grade_total_s": 96.78
+  },
+  "replay": {
+    "replay/reward": 1.0,
+    "replay/el": 1.0,
+    "replay/t_model": 1.0,
+    "replay/t_col": 1.0,
+    "replay/models_not_built_by_dbt": 0.0,
+    "replay/has_el_config": 1.0,
+    "replay/has_dbt_project": 1.0,
+    "replay/el_ok": 1.0,
+    "replay/el_apply_ok": 1.0,
+    "replay/el_cache_hit": 0.0,
+    "replay/dbt_ok": 1.0,
+    "replay/retried": 0.0,
+    "replay/skipped_live_zero": 0.0
+  },
+  "freeze": {
+    "freeze/suspended": 1.0,
+    "freeze/artifacts_ok": 1.0,
+    "freeze/state_ok": 1.0,
+    "freeze/limit_hit": 0.0,
+    "freeze/retried": 0.0
+  },
+  "tool_counts": {
+    "tools/bash": 3.0,
+    "tools/write_file": 7.0,
+    "tools/run_sync": 1.0,
+    "tools/sql_query": 1.0,
+    "tools/submit": 1.0,
+    "tools/syncs_ok": 1.0
+  },
+  "timings_s": {
+    "start (namespace + sandbox + egress proxy)": 4.26,
+    "episode/bash: explore": 0.06,
+    "episode/write_file": 0.34,
+    "episode/bash: terraform apply": 13.45,
+    "episode/run_sync": 79.62,
+    "episode/sql_query": 0.79,
+    "episode/bash: dbt run": 5.83,
+    "episode/submit": 0.29,
+    "final_grade (live + replay)": 96.78,
+    "cleanup (sandbox, Airbyte, database)": 0.77,
+    "total": 202.18
+  },
+  "leftovers": {
+    "snowflake_databases": [],
+    "airbyte": {
+      "connections": [],
+      "sources": [],
+      "destinations": []
+    },
+    "containers": [],
+    "networks": []
+  }
+}

@@ -1,5 +1,9 @@
 """Publish the custom REST-API source connector for selected official tasks.
 
+SPDX-License-Identifier: CC-BY-SA-4.0. Unlike the rest of this repository (MIT), this
+file is under CC BY-SA 4.0 because it is adapted from ELT-Bench
+(https://github.com/uiuc-kang-lab/ELT-Bench, by its authors, CC BY-SA 4.0).
+
 Adapted from E:setup/setup_airbyte.py, which imports the whole manifest
 (E:setup/elt_snowflake.yaml, 193 streams for 86 tasks) as one Connector Builder
 project. Here the manifest is cut down to the streams of the chosen tasks, with the

@@ -14,7 +14,7 @@ and columns, never their values (`scripts/secret_scan.py` checks this).
 | [airbyte_el_snowflake.json](airbyte_el_snowflake.json) | B2: gold Terraform through Airbyte into a per-rollout Snowflake database, row counts + fingerprints, gold dbt, grade, a second sync, cleanup |
 | [gold_rollout.json](gold_rollout.json) | B4 + B5: scripted gold policy through the full env, reward breakdown, per-stage timings, termination, the official evaluator's result |
 | [negative_empty.json](negative_empty.json), [negative_duplicate_sync.json](negative_duplicate_sync.json) | B6: negative controls |
-| [snowflake_usage.json](snowflake_usage.json) | B7: credit estimate from the service user's query history |
+| [snowflake_usage.json](snowflake_usage.json) | B7: the service user's query counts and the administrator's query for billed credits |
 
 ## Gold rollout (B4)
 
