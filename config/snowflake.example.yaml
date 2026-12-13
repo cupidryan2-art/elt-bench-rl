@@ -1,0 +1,16 @@
+# Copy to config/snowflake.yaml (gitignored) and fill in ONLY `account`.
+# `python -m elt_rl.official snowflake-keygen` creates that copy for you.
+#
+# account: the account identifier, ORGNAME-ACCOUNTNAME, e.g. ABCDEFG-XY12345.
+#   Snowsight: click your name / account at the bottom left -> Account ->
+#   "View account details" -> "Account identifier" (copy it as shown).
+#   Or run in a worksheet:
+#     SELECT CURRENT_ORGANIZATION_NAME() || '-' || CURRENT_ACCOUNT_NAME();
+account: FILL_ME-IN
+
+# Created by setup/snowflake_setup.sql; leave as is.
+user: ELT_RL_SVC
+role: ELT_RL_ROLE
+warehouse: ELT_RL_WH
+private_key_path: secrets/snowflake_rsa_key.p8
+database_prefix: ELTRL_

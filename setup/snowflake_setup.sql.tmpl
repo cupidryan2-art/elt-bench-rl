@@ -1,0 +1,70 @@
+-- elt-bench-rl: one-time Snowflake setup (Phase 4).
+-- Paste the GENERATED file setup/snowflake_setup.sql (not this template) into a
+-- Snowsight SQL worksheet and click "Run all" while your role is ACCOUNTADMIN.
+-- Re-running it is safe: every statement is idempotent.
+--
+-- What it creates (nothing else is touched):
+--   ELT_RL_ROLE     role used by the RL env, dbt and Airbyte; may only create
+--                   databases and use one warehouse
+--   ELT_RL_WH       X-SMALL warehouse, suspends after 60 s idle, resumes on demand
+--   ELT_RL_MONITOR  resource monitor: {{CREDIT_QUOTA}} credits/month on ELT_RL_WH,
+--                   suspends the warehouse at 100 % (and kills running queries at 110 %)
+--   ELT_RL_SVC      TYPE = SERVICE user: key-pair login only, no password, no MFA
+
+USE ROLE ACCOUNTADMIN;
+
+-- 1. Role ---------------------------------------------------------------------------
+CREATE ROLE IF NOT EXISTS ELT_RL_ROLE
+  COMMENT = 'elt-bench-rl: per-rollout databases ELTRL_*, dbt and Airbyte';
+-- Let SYSADMIN (and so ACCOUNTADMIN) see and clean up what ELT_RL_ROLE creates.
+GRANT ROLE ELT_RL_ROLE TO ROLE SYSADMIN;
+
+-- 2. Warehouse ----------------------------------------------------------------------
+CREATE WAREHOUSE IF NOT EXISTS ELT_RL_WH
+  WAREHOUSE_SIZE = XSMALL
+  AUTO_SUSPEND = 60
+  AUTO_RESUME = TRUE
+  INITIALLY_SUSPENDED = TRUE
+  STATEMENT_TIMEOUT_IN_SECONDS = 900
+  COMMENT = 'elt-bench-rl';
+ALTER WAREHOUSE ELT_RL_WH SET
+  WAREHOUSE_SIZE = XSMALL AUTO_SUSPEND = 60 AUTO_RESUME = TRUE;
+
+-- 3. Resource monitor (credit cap) ----------------------------------------------------
+CREATE OR REPLACE RESOURCE MONITOR ELT_RL_MONITOR
+  WITH CREDIT_QUOTA = {{CREDIT_QUOTA}}
+  FREQUENCY = MONTHLY
+  START_TIMESTAMP = IMMEDIATELY
+  TRIGGERS
+    ON 50 PERCENT DO NOTIFY
+    ON 90 PERCENT DO NOTIFY
+    ON 100 PERCENT DO SUSPEND
+    ON 110 PERCENT DO SUSPEND_IMMEDIATE;
+ALTER WAREHOUSE ELT_RL_WH SET RESOURCE_MONITOR = ELT_RL_MONITOR;
+
+-- 4. Grants: the minimum for per-rollout CREATE / DROP DATABASE ----------------------
+-- ELT_RL_ROLE owns every ELTRL_* database it creates, so it can create schemas and
+-- tables in it (our env, dbt, Airbyte incl. its AIRBYTE_INTERNAL schema) and drop it.
+-- It gets no access to any other database.
+GRANT CREATE DATABASE ON ACCOUNT TO ROLE ELT_RL_ROLE;
+GRANT USAGE ON WAREHOUSE ELT_RL_WH TO ROLE ELT_RL_ROLE;
+
+-- 5. Service user (key-pair only) ----------------------------------------------------
+CREATE USER IF NOT EXISTS ELT_RL_SVC
+  TYPE = SERVICE
+  DEFAULT_ROLE = ELT_RL_ROLE
+  DEFAULT_WAREHOUSE = ELT_RL_WH
+  COMMENT = 'elt-bench-rl service user (key-pair auth)';
+ALTER USER ELT_RL_SVC SET
+  TYPE = SERVICE
+  DEFAULT_ROLE = ELT_RL_ROLE
+  DEFAULT_WAREHOUSE = ELT_RL_WH
+  RSA_PUBLIC_KEY = '{{RSA_PUBLIC_KEY}}';
+GRANT ROLE ELT_RL_ROLE TO USER ELT_RL_SVC;
+
+-- 6. Check ----------------------------------------------------------------------------
+-- In the result of the next statement, the row RSA_PUBLIC_KEY_FP must read:
+--   {{RSA_PUBLIC_KEY_FP}}
+DESC USER ELT_RL_SVC;
+SHOW GRANTS TO ROLE ELT_RL_ROLE;
+SELECT CURRENT_ORGANIZATION_NAME() || '-' || CURRENT_ACCOUNT_NAME() AS account_identifier;

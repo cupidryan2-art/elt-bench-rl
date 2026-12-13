@@ -32,3 +32,4 @@ spikes/**/.user.yml
 # Phase 4: keys and local credentials (never committed)
 secrets/
 config/snowflake.yaml
+setup/snowflake_setup.sql

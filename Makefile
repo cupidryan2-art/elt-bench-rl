@@ -3,7 +3,7 @@ OFFICIAL_IMAGE ?= elt-rl-sandbox-official:0.1
 OFFICIAL_TASK ?= trains
 UV ?= uv
 
-.PHONY: setup lint format test integration tinker-test rl-offline rl-offline-example rl-step sandbox-image sandbox-image-official ground-truth clean-sandboxes official-setup official-down airbyte-test snowflake-test
+.PHONY: setup lint format test integration tinker-test rl-offline rl-offline-example rl-step sandbox-image sandbox-image-official ground-truth clean-sandboxes official-setup official-down airbyte-test snowflake-test snowflake-keygen
 
 setup:
 	$(UV) sync
@@ -62,6 +62,10 @@ official-down:
 # Official task through the real Airbyte into the local Postgres (gold Terraform + dbt).
 airbyte-test: sandbox-image-official
 	$(UV) run pytest -q -m airbyte
+
+# RSA key pair (secrets/), setup/snowflake_setup.sql, config/snowflake.yaml. Prints no secret.
+snowflake-keygen:
+	$(UV) run python -m elt_rl.official snowflake-keygen
 
 # Live Snowflake checks (part B); skipped without config/snowflake.yaml + secrets/.
 snowflake-test:

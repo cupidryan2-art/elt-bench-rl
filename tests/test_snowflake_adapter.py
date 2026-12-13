@@ -239,3 +239,53 @@ def test_key_file_never_an_artifact():
     }
     kept = set(submitted_artifacts(files, "elt/main.tf"))
     assert kept == {"elt/main.tf", "elt/dbt/dbt_project.yml"}
+
+
+def test_keygen_sql_and_gold_terraform(fake):
+    from elt_rl.official import snowflake_keygen as kg
+    from elt_rl.official.gold import render_terraform, terraform_values
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pub = key.public_key().public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+    sql = kg.render_sql(pub, credit_quota=5)
+    body = kg.public_key_body(pub)
+    assert f"RSA_PUBLIC_KEY = '{body}'" in sql and "-----" not in body
+    assert kg.public_key_fingerprint(pub).startswith("SHA256:") and "{{" not in sql
+    for needle in (
+        "TYPE = SERVICE",
+        "WAREHOUSE_SIZE = XSMALL",
+        "AUTO_SUSPEND = 60",
+        "AUTO_RESUME = TRUE",
+        "CREDIT_QUOTA = 5",
+        "ON 100 PERCENT DO SUSPEND",
+        "GRANT CREATE DATABASE ON ACCOUNT TO ROLE ELT_RL_ROLE",
+    ):
+        assert needle in sql
+    assert "PASSWORD" not in sql.upper().replace("NO PASSWORD", "")
+
+    adapter, _, _ = fake
+    ns = adapter.namespace_for("trains_0123456789")
+    config = adapter.render_task_config(
+        {
+            "Airbyte": {
+                "config": {
+                    "server_url": "http://a/",
+                    "username": "agent",
+                    "password": "p",
+                    "workspace_id": "w",
+                    "name_prefix": "rl_x_",
+                    "snowflake_definition_id": "424892c4-daac-4491-b35d-c6688ba547ba",
+                }
+            },
+            "flat_files": [{"table": "train", "path": "https://example.invalid/t.csv"}],
+            "snowflake": {"config": {"password": "x"}},
+        },
+        ns,
+    )
+    tf = render_terraform("trains", terraform_values(config, {}), "snowflake")
+    dest = tf["elt/destination_snowflake.tf"]
+    assert f'database  = "{ns.database}"' in dest
+    assert f'file("{SANDBOX_KEY_PATH}")' in dest
+    assert "elt/destination_postgres.tf" not in tf

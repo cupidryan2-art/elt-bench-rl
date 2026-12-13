@@ -5,6 +5,8 @@
 * ``up <task>`` / ``down``: start / stop its source services (``elt_rl.official.services``).
 * ``airbyte-setup <task>...``: publish the trimmed custom connector
   (``elt_rl.official.airbyte_setup``).
+* ``snowflake-keygen``: key pair in secrets/, setup/snowflake_setup.sql and
+  config/snowflake.yaml (``elt_rl.official.snowflake_keygen``).
 """
 
 from __future__ import annotations
@@ -34,6 +36,13 @@ def main(argv: list[str] | None = None) -> int:
     d.add_argument("--with-postgres-destination", action="store_true")
     a = sub.add_parser("airbyte-setup")
     a.add_argument("tasks", nargs="+")
+    if argv is None:
+        argv = sys.argv[1:]
+    if argv[:1] == ["snowflake-keygen"]:
+        from elt_rl.official import snowflake_keygen
+
+        return snowflake_keygen.main(argv[1:])
+    sub.add_parser("snowflake-keygen", help="key pair, setup SQL, config template")
     args = p.parse_args(argv)
     if args.cmd == "fetch":
         bundle = load_official_task(args.elt_bench, args.task)

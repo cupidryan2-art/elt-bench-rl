@@ -42,6 +42,20 @@ def terraform_values(config: dict[str, Any], destination: dict[str, Any]) -> dic
     }
     for f in config.get("flat_files") or []:
         values[f"{f['table'].upper()}_URL"] = f["path"]
+    sf = (config.get("snowflake") or {}).get("config") or {}
+    if "host" in sf:  # rendered by SnowflakeAdapter.render_task_config (key-pair fields)
+        values.update(
+            {
+                "SNOWFLAKE_DEFINITION_ID": ab.get("snowflake_definition_id", ""),
+                "SNOWFLAKE_HOST": sf["host"],
+                "SNOWFLAKE_ROLE": sf["role"],
+                "SNOWFLAKE_WAREHOUSE": sf["warehouse"],
+                "SNOWFLAKE_DATABASE": sf["database"],
+                "SNOWFLAKE_SCHEMA": sf["schema"],
+                "SNOWFLAKE_USER": sf["username"],
+                "SNOWFLAKE_PRIVATE_KEY_PATH": sf["private_key_path"],
+            }
+        )
     values.update({k: str(v) for k, v in destination.items()})
     return values
 
