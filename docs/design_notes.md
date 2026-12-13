@@ -1,6 +1,6 @@
 # Design notes
 
-Decisions up to Phase 1, each with a short rationale. Phase 0 findings are cited as
+Design decisions, phase by phase, each with a short rationale. Phase 0 findings are cited as
 `recon B4` etc. ([phase0_recon.md](phase0_recon.md)).
 
 ## Architecture

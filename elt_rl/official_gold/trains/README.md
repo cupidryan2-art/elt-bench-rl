@@ -1,5 +1,9 @@
 # Gold solution for the official task `trains` (hand-written)
 
+**This is a hand-written reference solution for one benchmark task, used only to test the
+environment. Exclude `trains` from any held-out evaluation of models trained with this
+repository.**
+
 Written from `data_model.yaml`, `schemas/*.csv` and `config.yaml` only; no ground-truth
 values were read or copied. Host-only: never copied into a sandbox except by the
 scripted gold policy, and never part of any task bundle.

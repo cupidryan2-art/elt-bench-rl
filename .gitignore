@@ -33,3 +33,6 @@ spikes/**/.user.yml
 secrets/
 config/snowflake.yaml
 setup/snowflake_setup.sql
+
+# private notes, kept on this machine only
+notes_private/

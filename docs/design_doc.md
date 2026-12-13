@@ -10,9 +10,9 @@ and is scored by executing checks against the warehouse.
 
 | grading criterion | status | one-line result | evidence |
 |---|---|---|---|
-| 1. credential-free local integration test | done | `make integration`: real sandboxes, dbt and grader on 4 toy tasks, including cheating policies | [reward_hacking.md](reward_hacking.md), [tests/integration/](../tests/integration/) |
-| 2. credentialed rollout on an official task | done with a scripted policy; no model rollout | `trains` on Snowflake through Airbyte: reward 1.0, ELT-Bench's own evaluator passes stage 1 and 2 | [official_trains_rollout/](examples/official_trains_rollout/README.md) |
-| 3. one Tinker RL step | implemented; **verified offline only** | one `forward_backward` + `optim_step` against a fake Tinker service; no live call succeeded | [offline_rl_step/](examples/offline_rl_step/README.md), [rl_run.md](rl_run.md) |
+| 1. credential-free local integration test | done | `make integration`: real sandboxes, dbt and grader on 4 toy tasks, including cheating policies | [reward_hacking.md](https://github.com/cupidryan2-art/elt-bench-rl/blob/main/docs/reward_hacking.md), [tests/integration/](https://github.com/cupidryan2-art/elt-bench-rl/tree/main/tests/integration) |
+| 2. credentialed rollout on an official task | done with a scripted policy; no model rollout | `trains` on Snowflake through Airbyte: reward 1.0, ELT-Bench's own evaluator passes stage 1 and 2 | [official_trains_rollout/](https://github.com/cupidryan2-art/elt-bench-rl/blob/main/docs/examples/official_trains_rollout/README.md) |
+| 3. one Tinker RL step | implemented; **verified offline only** | one `forward_backward` + `optim_step` against a fake Tinker service; no live call succeeded | [offline_rl_step/](https://github.com/cupidryan2-art/elt-bench-rl/blob/main/docs/examples/offline_rl_step/README.md), [rl_run.md](https://github.com/cupidryan2-art/elt-bench-rl/blob/main/docs/rl_run.md) |
 
 Criterion 3 was not run live because the Tinker free tier needs a positive prepaid balance
 (minimum top-up $10). Graders can run it with their own key: `make rl-step`.
@@ -33,9 +33,9 @@ stays on the host.
 **Prompt.** The system prompt states the two goals (load every source exactly once; build
 every model with dbt), lists the files and tools, and states the rules of grading: the
 pipeline is re-run from `elt/`, possibly on different data, and only dbt-built tables
-count. It never mentions reference answers ([prompts.py](../elt_rl/prompts.py)).
+count. It never mentions reference answers ([prompts.py](https://github.com/cupidryan2-art/elt-bench-rl/blob/main/elt_rl/prompts.py)).
 
-**Tools** ([tools.py](../elt_rl/tools.py)):
+**Tools** ([tools.py](https://github.com/cupidryan2-art/elt-bench-rl/blob/main/elt_rl/tools.py)):
 
 | tool | what it does |
 |---|---|
@@ -64,7 +64,7 @@ cancellation; tests check that nothing is left.
 (b) builds every requested model with the right rows and columns, and (c) still does both
 when only the submitted files are run again.
 
-**Verification by execution** ([grader.py](../elt_rl/grader.py)):
+**Verification by execution** ([grader.py](https://github.com/cupidryan2-art/elt-bench-rl/blob/main/elt_rl/grader.py)):
 
 1. *live*: grade the frozen final state;
 2. *replay*: in a fresh namespace and sandbox, run only the submitted EL config and dbt
@@ -97,7 +97,7 @@ need. The builder returns its own termination policy and `train.py` asserts it i
 counts only rows in stage 1. Our scripted `wrong_model` policy multiplies one column by
 1.01 and still passes an official-style check on 2 of 3 toy tasks. We compare with
 relative 1e-4 and keep the official-style score as a metric only
-([design_notes.md](design_notes.md), "Why our grader is stricter").
+([design_notes.md](https://github.com/cupidryan2-art/elt-bench-rl/blob/main/docs/design_notes.md), "Why our grader is stricter").
 
 ## 4. Architecture (Step 3)
 
@@ -116,7 +116,7 @@ relative 1e-4 and keep the official-style score as a metric only
 A warehouse is one `DestinationAdapter` subclass (namespaces, inspection, guarded SQL, dbt
 profile, egress hosts, Airbyte destination); an EL tool is one `ExtractLoadBackend`
 subclass. DuckDB and Snowflake are used by the env; a Postgres adapter exists for testing
-Airbyte without credentials. Method table: [README](../README.md#how-to-add-a-new-warehouse).
+Airbyte without credentials. Method table: [README](https://github.com/cupidryan2-art/elt-bench-rl/blob/main/README.md#how-to-add-a-new-warehouse).
 
 **Sandbox and egress.** Local mode has no network interface. In credentialed mode the
 sandbox sits alone on an internal Docker network whose only peer is a proxy. The proxy
@@ -143,7 +143,7 @@ transcripts.
 ## 5. Reward hacking (Step 4)
 
 Each loophole has a defense and, where stated, an adversarial scripted policy with a
-reward bound. Full table with test names: [reward_hacking.md](reward_hacking.md).
+reward bound. Full table with test names: [reward_hacking.md](https://github.com/cupidryan2-art/elt-bench-rl/blob/main/docs/reward_hacking.md).
 
 | loophole | defense | evidence (toy tasks) |
 |---|---|---|
@@ -163,7 +163,7 @@ reward bound. Full table with test names: [reward_hacking.md](reward_hacking.md)
    and all rollouts share one role, so an agent could read or drop another rollout's
    database. The better design keeps the key on the host: a host-side `run_dbt` tool,
    the key injected into the Airbyte destination by the host, and per-rollout roles
-   ([design_notes.md](design_notes.md), B8). Designed, not implemented. Until then, run
+   ([design_notes.md](https://github.com/cupidryan2-art/elt-bench-rl/blob/main/docs/design_notes.md), B8). Designed, not implemented. Until then, run
    credentialed rollouts one at a time.
 2. **No hidden-data replay on official tasks**: they have no gold solution. Hardcoding
    there is only limited by the replay, which would not catch it.
@@ -192,7 +192,7 @@ One Snowflake run after the change took 202 s against 284 s before (both without
 official evaluator), with the replay sync at 70 s against 97 s. It is one run on each
 side and unchanged stages were also faster, so it is not all due to the change.
 
-**Not implemented**, with reasons in [efficiency.md](efficiency.md): starting the next
+**Not implemented**, with reasons in [efficiency.md](https://github.com/cupidryan2-art/elt-bench-rl/blob/main/docs/efficiency.md): starting the next
 rollouts while a group is graded (memory), a T-only curriculum on a pre-loaded raw zone
 (a different task), a warm sandbox pool (needs another isolation design), and a
 Snowflake `CLONE` cache (the agent holds the key that could write it).
@@ -201,7 +201,7 @@ Snowflake `CLONE` cache (the agent holds the key that could write it).
 
 * **No live Tinker run.** Model availability, the real model's tool-call output, request
   acceptance, throughput and real reward variance are unverified
-  ([rl_run.md](rl_run.md), "What is verified, and what is not"). Nothing here shows that a
+  ([rl_run.md](https://github.com/cupidryan2-art/elt-bench-rl/blob/main/docs/rl_run.md), "What is verified, and what is not"). Nothing here shows that a
   model learns.
 * **One official task**, run with a scripted policy. Other tasks use source types
   (Postgres, MongoDB, S3) that are not wired up.
@@ -209,7 +209,7 @@ Snowflake `CLONE` cache (the agent holds the key that could write it).
 * **Ground-truth hygiene disclosure.** In Phase 4A a `head -3` on the downloaded `trains`
   ground truth printed its header and two rows to a terminal. The gold solution was written
   from `data_model.yaml` alone and is used only to test the environment
-  ([design_notes.md](design_notes.md), "Ground-truth hygiene").
+  ([design_notes.md](https://github.com/cupidryan2-art/elt-bench-rl/blob/main/docs/design_notes.md), "Ground-truth hygiene").
 
 Next, in order: (1) run `make rl-step` live; (2) move the Snowflake key off the sandbox
 (B8), which also allows a warehouse-side EL cache; (3) a model rollout on `trains`;
@@ -226,7 +226,7 @@ make integration
 ```
 
 **Criterion 2** (your Snowflake account; setup steps in the
-[README](../README.md#reproducing-criterion-2-a-credentialed-rollout-on-trains)): install
+[README](https://github.com/cupidryan2-art/elt-bench-rl/blob/main/README.md#reproducing-criterion-2-a-credentialed-rollout-on-trains)): install
 Airbyte 1.5.1, `make snowflake-keygen`, run the generated SQL, set `account:` in
 `config/snowflake.yaml`, then:
 
@@ -247,3 +247,9 @@ make rl-offline
 ```bash
 make rl-step
 ```
+
+## Tooling
+
+Implementation was assisted by Claude Code (an AI coding assistant); design decisions,
+reviews and verification are documented in the repo
+([design_notes.md](https://github.com/cupidryan2-art/elt-bench-rl/blob/main/docs/design_notes.md)).

@@ -21,12 +21,15 @@ Open risk for criterion 2: in credentialed mode the sandbox holds a Snowflake ke
 by all rollouts ([reward_hacking.md](docs/reward_hacking.md) row 17), so run those
 rollouts one at a time.
 
+**Benchmark hygiene.** [elt_rl/official_gold/trains/](elt_rl/official_gold/trains/README.md)
+is a hand-written reference solution for one benchmark task, used only to test the
+environment. Exclude `trains` from any held-out evaluation of models trained with this
+repository.
+
 ## Quickstart: credential-free test
 
 Needs Docker (OrbStack works), [uv](https://docs.astral.sh/uv/), `git` and `make`, and
 network access for the first build. No accounts or keys.
-While the repository is private, the clone needs your GitHub access (for example
-`gh repo clone cupidryan2-art/elt-bench-rl` in place of the first command).
 
 ```bash
 git clone https://github.com/cupidryan2-art/elt-bench-rl.git
