@@ -420,3 +420,57 @@ def test_billing_watch_cancels_on_402():
 def test_gitignore_covers_secrets_and_runs():
     text = (Path(__file__).resolve().parent.parent / ".gitignore").read_text().splitlines()
     assert ".env" in text and "runs/" in text
+
+
+# ---------------------------------------------------------------------------
+# make rl-step: `train step` = R1 then R2; a 402 stops it with a clear message
+# ---------------------------------------------------------------------------
+
+
+def test_step_runs_r1_then_r2_and_stops_after_a_failed_r1(monkeypatch):
+    from elt_rl import train
+
+    seen = []
+
+    def fake_run_one(args):
+        seen.append((args.mode, args.run_name, args.group_size, args.tasks))
+        return rc_by_mode[args.mode]
+
+    monkeypatch.setattr(train, "run_one", fake_run_one)
+    rc_by_mode = {"r1": 0, "r2": 0}
+    assert train.main(["step", "--run-name", "s"]) == 0
+    assert seen == [("r1", "s/r1", 1, ["warmup"]), ("r2", "s/r2", 4, None)]
+
+    seen.clear()
+    rc_by_mode = {"r1": train.EXIT_BILLING, "r2": 0}
+    assert train.main(["step", "--run-name", "s"]) == train.EXIT_BILLING
+    assert [s[0] for s in seen] == ["r1"]  # R2 never starts after a 402
+
+
+def test_402_prints_the_prepaid_balance_hint(monkeypatch, tmp_path, capsys):
+    from elt_rl import train
+
+    async def billing_stop(args, run_dir):
+        raise tinker_setup.BillingStop(tinker_setup.BILLING_STOP_MESSAGE)
+
+    monkeypatch.setattr(train, "RUNS_DIR", tmp_path)
+    monkeypatch.setattr(train, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(train, "amain", billing_stop)
+    monkeypatch.setattr(train, "setup_logging", lambda run_dir: None)
+    rc = train.main(["r1", "--run-name", "x"])
+    assert rc == train.EXIT_BILLING
+    hint = (
+        "Tinker free tier requires a positive prepaid balance; add credit in the console and rerun."
+    )
+    assert hint == tinker_setup.BILLING_HINT
+    assert hint in capsys.readouterr().err
+    report = (tmp_path / "x" / "report.json").read_text()
+    assert '"stopped": "billing"' in report and hint in report
+
+
+def test_offline_mode_is_in_the_cli():
+    from elt_rl.train import build_parser
+
+    args = build_parser().parse_args(["offline"])
+    assert args.policies == ("gold", "el_only", "empty", "wrong_model")
+    assert args.groups_per_batch == 4 and args.group_size == 4 and args.max_steps == 1

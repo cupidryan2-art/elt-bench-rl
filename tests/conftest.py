@@ -52,7 +52,7 @@ def pytest_collection_modifyitems(config, items):
                 tinker_reason, tinker_checked = _tinker_key_missing(), True
             if tinker_reason:
                 item.add_marker(pytest.mark.skip(reason=tinker_reason))
-        if "integration" in item.keywords:
+        if "integration" in item.keywords or "offline_rl" in item.keywords:
             if not checked:
                 reason, checked = _docker_ready(), True
             if reason:

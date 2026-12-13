@@ -38,8 +38,9 @@ asyncio_default_fixture_loop_scope = "function"
 markers = [
     "integration: needs Docker and the sandbox image (make sandbox-image)",
     "tinker: calls the Tinker service; needs TINKER_API_KEY (env or .env), skipped without it",
+    "offline_rl: one RL step of the real cookbook loop against a fake Tinker; needs Docker, no key",
 ]
-addopts = "-m 'not integration and not tinker'"
+addopts = "-m 'not integration and not tinker and not offline_rl'"
 timeout = 600
 
 [tool.ruff]

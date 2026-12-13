@@ -26,9 +26,12 @@ logger = logging.getLogger(__name__)
 KEY_NAME = "TINKER_API_KEY"
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BILLING_STOP = threading.Event()
+BILLING_HINT = (
+    "Tinker free tier requires a positive prepaid balance; add credit in the console and rerun."
+)
 BILLING_STOP_MESSAGE = (
-    "Tinker returned HTTP 402 (billing problem: e.g. a $0 prepaid balance; the free tier "
-    "needs a positive balance). Stopping now, nothing retried."
+    "Tinker returned HTTP 402 (billing problem: e.g. a $0 prepaid balance). "
+    f"Stopping now, nothing retried. {BILLING_HINT}"
 )
 
 

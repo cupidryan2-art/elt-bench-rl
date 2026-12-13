@@ -6,6 +6,8 @@ no Airbyte)::
     uv run python -m elt_rl.train r0     # connectivity: sample one short completion
     uv run python -m elt_rl.train r1     # dry rollout: 1 episode on `warmup`, no training
     uv run python -m elt_rl.train r2     # one RL step: 4 groups x 4 on warmup + 3 toy tasks
+    uv run python -m elt_rl.train step   # graders: R1 then R2 (``make rl-step``)
+    uv run python -m elt_rl.train offline  # R2's code path against a fake Tinker (no key)
 
 Every run first (1) loads ``TINKER_API_KEY`` from ``.env`` (never printed),
 (2) prices a pessimistic token bound with ``configs/tinker_prices.yaml`` and
@@ -117,6 +119,7 @@ class StepRecorder:
     def __init__(self, run_dir: Path):
         self.run_dir = run_dir
         self.steps: list[dict[str, Any]] = []
+        self.policy_checks: list[dict[str, Any]] = []
 
     def record_batch(self, groups: list[Any], data_D: list[Any], metrics: dict) -> None:
         from tinker_cookbook.rl.data_processing import compute_advantages
@@ -210,7 +213,7 @@ def training_hooks(recorder: StepRecorder):
         eff = orig_defaults(dataset, *args, **kwargs)
         # The dataset the loop really trains on: assert again, on it.
         builders = [b for i in range(len(eff)) for b in eff.get_batch(i)]
-        assert_termination_policy(builders)
+        recorder.policy_checks.append(assert_termination_policy(builders))
         return eff
 
     train_mod.prepare_minibatch = prepare_minibatch
@@ -236,17 +239,25 @@ def run_dir_for(name: str | None, mode: str) -> Path:
     return d
 
 
+_LOG_HANDLERS: list[logging.Handler] = []
+
+
 def setup_logging(run_dir: Path) -> None:
     tinker_setup.install_secret_redaction()
     fmt = logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
     root = logging.getLogger()
     root.setLevel(logging.INFO)
+    for h in _LOG_HANDLERS:  # a second run in the same process (``step``)
+        root.removeHandler(h)
+        h.close()
+    _LOG_HANDLERS.clear()
     fh = logging.FileHandler(run_dir / "run.log")
     fh.setFormatter(fmt)
     sh = logging.StreamHandler(sys.stdout)
     sh.setFormatter(fmt)
     root.addHandler(fh)
     root.addHandler(sh)
+    _LOG_HANDLERS.extend((fh, sh))
     for noisy in ("httpx", "httpcore", "urllib3", "filelock"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
@@ -452,11 +463,10 @@ async def run_r1(args: argparse.Namespace, run_dir: Path) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-async def run_r2(args: argparse.Namespace, run_dir: Path) -> dict[str, Any]:
-    from tinker_cookbook import checkpoint_utils
-    from tinker_cookbook.rl import train as train_mod
-
-    tasks = args.tasks or list(R2_TASKS)
+def r2_setup(
+    args: argparse.Namespace, run_dir: Path, tasks: list[str]
+) -> tuple[ELTDatasetBuilder, budget.RunShape]:
+    """The dataset builder and the token bound of one RL step (R2 and offline)."""
     dataset_builder = ELTDatasetBuilder(
         model_name=args.model,
         batch_size=args.groups_per_batch,
@@ -467,30 +477,44 @@ async def run_r2(args: argparse.Namespace, run_dir: Path) -> dict[str, Any]:
         seed=args.seed,
         env=env_config(args, run_dir),
     )
-    n_traj = args.groups_per_batch * args.group_size * args.max_steps
     shape = budget.RunShape(
-        n_trajectories=n_traj,
+        n_trajectories=args.groups_per_batch * args.group_size * args.max_steps,
         max_turns=args.max_turns,
         max_tokens=args.max_tokens,
         max_trajectory_tokens=args.max_trajectory_tokens,
         optim_steps=1,  # every trajectory is trained on once
     )
-    # Startup assertion before any Tinker call, on the same builder config.
-    dataset, _ = await dataset_builder()
-    policy_info = assert_termination_policy(effective_builders(dataset, args.model))
+    return dataset_builder, shape
+
+
+async def check_dataset_policy(dataset_builder: ELTDatasetBuilder, model: str) -> dict[str, Any]:
+    """Startup assertion on the builders the loop will run (before any Tinker call)."""
     from tinker_cookbook.rl.rollout_presets import default_rollout_config_for_model
 
-    model_default = default_rollout_config_for_model(args.model).termination
+    dataset, _ = await dataset_builder()
+    info = assert_termination_policy(effective_builders(dataset, model))
+    model_default = default_rollout_config_for_model(model).termination
+    default_zrol = getattr(model_default, "zero_reward_on_limit", None)
     say(
-        f"termination policy: ours, zero_reward_on_limit={policy_info['zero_reward_on_limit']} "
-        f"for all {policy_info['n_groups']} groups (model default would be "
-        f"zero_reward_on_limit={getattr(model_default, 'zero_reward_on_limit', None)})"
+        f"termination policy: ours, zero_reward_on_limit={info['zero_reward_on_limit']} "
+        f"for all {info['n_groups']} groups (model default would be "
+        f"zero_reward_on_limit={default_zrol})"
     )
-    report: dict[str, Any] = {"run": "R2", **guard_and_preflight(args, shape)}
-    report["termination_policy"] = {
-        **policy_info,
-        "model_default_zero_reward_on_limit": getattr(model_default, "zero_reward_on_limit", None),
-    }
+    return {**info, "model_default_zero_reward_on_limit": default_zrol}
+
+
+async def train_one_step(
+    args: argparse.Namespace,
+    run_dir: Path,
+    dataset_builder: ELTDatasetBuilder,
+    tasks: list[str],
+) -> dict[str, Any]:
+    """Run ``rl.train.main`` for ``args.max_steps`` step(s) with our hooks; return
+    the step record, checkpoint and token usage."""
+    from tinker_cookbook import checkpoint_utils
+    from tinker_cookbook.rl import train as train_mod
+    from tinker_cookbook.utils.cost_estimation import TokenUsage
+
     config = train_mod.Config(
         learning_rate=args.lr,
         dataset_builder=dataset_builder,
@@ -508,46 +532,103 @@ async def run_r2(args: argparse.Namespace, run_dir: Path) -> dict[str, Any]:
         num_groups_to_log=args.groups_per_batch,
         temperature=1.0,
     )
-    report["config"] = {
-        "learning_rate": args.lr,
-        "lora_rank": args.lora_rank,
-        "loss_fn": config.loss_fn,
-        "groups_per_batch": args.groups_per_batch,
-        "group_size": args.group_size,
-        "max_steps": args.max_steps,
-        "max_turns": args.max_turns,
-        "max_tokens": args.max_tokens,
-        "max_trajectory_tokens": args.max_trajectory_tokens,
-        "tasks": tasks,
+    out: dict[str, Any] = {
+        "config": {
+            "learning_rate": args.lr,
+            "lora_rank": args.lora_rank,
+            "loss_fn": config.loss_fn,
+            "groups_per_batch": args.groups_per_batch,
+            "group_size": args.group_size,
+            "max_steps": args.max_steps,
+            "max_turns": args.max_turns,
+            "max_tokens": args.max_tokens,
+            "max_trajectory_tokens": args.max_trajectory_tokens,
+            "tasks": tasks,
+        }
     }
     recorder = StepRecorder(run_dir)
     t0 = time.monotonic()
     with training_hooks(recorder):
         await train_mod.main(config)
-    report["seconds"] = time.monotonic() - t0
-    report["steps"] = recorder.steps
-    report["run_stats"] = RUN_STATS.snapshot()
+    out["seconds"] = time.monotonic() - t0
+    out["steps"] = recorder.steps
+    out["termination_policy_checked_on_loop_dataset"] = recorder.policy_checks
+    out["run_stats"] = RUN_STATS.snapshot()
     ckpt = checkpoint_utils.get_last_checkpoint(str(run_dir))
-    report["checkpoint"] = ckpt.to_dict() if ckpt else None
+    out["checkpoint"] = ckpt.to_dict() if ckpt else None
     metrics_path = run_dir / "metrics.jsonl"
     if metrics_path.is_file():
         rows = [json.loads(x) for x in metrics_path.read_text().splitlines() if x.strip()]
-        report["logged_metrics"] = rows
+        out["logged_metrics"] = rows
         last = {k: v for r in rows for k, v in r.items()}
-        report["usage"] = {
-            "tokens": {k: v for k, v in last.items() if k.startswith("tokens/cumulative/")},
-            "cookbook_cost_usd": last.get("cost/cumulative_usd"),
-        }
-        toks = report["usage"]["tokens"]
-        from tinker_cookbook.utils.cost_estimation import TokenUsage
-
+        toks = {k: v for k, v in last.items() if k.startswith("tokens/cumulative/")}
         u = TokenUsage(
             sampled=int(toks.get("tokens/cumulative/sampled", 0)),
             prefill_cached=int(toks.get("tokens/cumulative/prefill_cached", 0)),
             prefill_uncached=int(toks.get("tokens/cumulative/prefill_uncached", 0)),
             trained=int(toks.get("tokens/cumulative/trained", 0)),
         )
-        report["usage"]["estimated_usd_from_price_table"] = budget.usd_for(args.model, u)
+        out["usage"] = {
+            "tokens": toks,
+            "cookbook_cost_usd": last.get("cost/cumulative_usd"),
+            "estimated_usd_from_price_table": budget.usd_for(args.model, u),
+        }
+    return out
+
+
+async def run_r2(args: argparse.Namespace, run_dir: Path) -> dict[str, Any]:
+    tasks = args.tasks or list(R2_TASKS)
+    dataset_builder, shape = r2_setup(args, run_dir, tasks)
+    policy = await check_dataset_policy(dataset_builder, args.model)
+    report: dict[str, Any] = {"run": "R2", **guard_and_preflight(args, shape)}
+    report["termination_policy"] = policy
+    report.update(await train_one_step(args, run_dir, dataset_builder, tasks))
+    return report
+
+
+# ---------------------------------------------------------------------------
+# offline: the same step against a fake Tinker service (no key, no network)
+# ---------------------------------------------------------------------------
+
+
+async def run_offline(args: argparse.Namespace, run_dir: Path) -> dict[str, Any]:
+    """R2's code path with :mod:`elt_rl.fake_tinker` in place of the service."""
+    from tinker_cookbook import tokenizer_utils
+    from tinker_cookbook.renderers import get_renderer
+
+    from elt_rl import fake_tinker
+    from elt_rl.tasks.loader import load_task
+
+    tasks = args.tasks or list(R2_TASKS)
+    dataset_builder, shape = r2_setup(args, run_dir, tasks)
+    report: dict[str, Any] = {
+        "run": "offline",
+        "fake_tinker": True,
+        "note": (
+            "OFFLINE RUN AGAINST A FAKE TINKER SERVICE. Sampling returns scripted "
+            "policies encoded with the real renderer; forward_backward / optim_step / "
+            "checkpoints are recorded, no model weights exist or change. Rewards, "
+            "advantages, datums and health metrics come from the real cookbook loop, "
+            "env, sandboxes and grader."
+        ),
+        "policy_mix": list(args.policies),
+    }
+    # Same budget guard as R2 (no preflight: nothing live is called).
+    est = budget.check_budget(args.model, shape, args.max_usd, args.allow_paid)
+    for line in est.lines():
+        say(line)
+    report["budget"] = {"model": est.model, "free": est.free, "bound_usd": est.usd}
+    report["termination_policy"] = await check_dataset_policy(dataset_builder, args.model)
+    renderer = get_renderer(args.renderer, tokenizer_utils.get_tokenizer(args.model))
+    log = fake_tinker.CallLog()
+    book = fake_tinker.ScriptBook(
+        [load_task(d) for d in task_dirs(tasks)], renderer, log, mix=args.policies
+    )
+    with fake_tinker.patched(book, rates=budget.price_for(args.model).rates):
+        report.update(await train_one_step(args, run_dir, dataset_builder, tasks))
+    calls = log.summary()
+    (run_dir / "fake_tinker_calls.json").write_text(json.dumps(calls, indent=2, default=str))
+    report["fake_tinker_calls"] = {k: v for k, v in calls.items() if k != "forward_backward"}
     return report
 
 
@@ -563,6 +644,8 @@ def build_parser() -> argparse.ArgumentParser:
         ("r0", "connectivity: one short completion"),
         ("r1", "dry rollout on warmup, sampling only"),
         ("r2", "one RL optimization step"),
+        ("step", "graders: preflight, R1, then R2 (one command)"),
+        ("offline", "R2 against a fake Tinker service: no key, no network"),
     ):
         s = sub.add_parser(mode, help=help_)
         s.add_argument("--model", default=DEFAULT_MODEL)
@@ -579,7 +662,14 @@ def build_parser() -> argparse.ArgumentParser:
         s.add_argument("--max-trajectory-tokens", type=int, default=48 * 1024)
         s.add_argument("--command-timeout", type=int, default=120)
         s.add_argument("--max-concurrent-groups", type=int, default=2)
-        if mode == "r2":
+        if mode == "offline":
+            s.add_argument(
+                "--policies",
+                type=lambda v: tuple(v.split(",")),
+                default=("gold", "el_only", "empty", "wrong_model"),
+                help="scripted policy mix inside each group",
+            )
+        if mode in ("r2", "step", "offline"):
             s.add_argument("--groups-per-batch", type=int, default=4)
             s.add_argument("--max-steps", type=int, default=1)
             s.add_argument("--lr", type=float, default=1e-4)
@@ -589,13 +679,15 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 async def amain(args: argparse.Namespace, run_dir: Path) -> dict[str, Any]:
-    runner = {"r0": run_r0, "r1": run_r1, "r2": run_r2}[args.mode]
+    runner = {"r0": run_r0, "r1": run_r1, "r2": run_r2, "offline": run_offline}[args.mode]
     report = await with_billing_watch(runner(args, run_dir))
     tdir = run_dir / "transcripts"
     if tdir.is_dir():
         paths = transcripts.write_best_worst(tdir, run_dir)
         if paths:
-            report["best_transcript"], report["worst_transcript"] = (str(p) for p in paths)
+            report["best_transcript"], report["worst_transcript"] = (
+                str(p.relative_to(REPO_ROOT)) for p in paths
+            )
         recs = transcripts.load_records(tdir)
         report["trajectories"] = [
             {
@@ -620,14 +712,7 @@ async def amain(args: argparse.Namespace, run_dir: Path) -> dict[str, Any]:
     return report
 
 
-def main(argv: list[str] | None = None) -> int:
-    from tinker_cookbook import model_info
-
-    args = build_parser().parse_args(argv)
-    if args.max_usd is None:
-        args.max_usd = 2.0 if args.allow_paid else 0.0
-    if args.renderer is None:
-        args.renderer = model_info.get_recommended_renderer_name(args.model)
+def run_one(args: argparse.Namespace) -> int:
     run_dir = run_dir_for(args.run_name, args.mode)
     setup_logging(run_dir)
     say(f"run dir: {run_dir.relative_to(REPO_ROOT)}; model {args.model}; renderer {args.renderer}")
@@ -636,9 +721,37 @@ def main(argv: list[str] | None = None) -> int:
     except tinker_setup.BillingStop as e:
         say(f"STOPPED: {e}")
         write_report(run_dir, {"run": args.mode, "stopped": "billing", "message": str(e)})
+        print(f"\n{tinker_setup.BILLING_HINT}\n", file=sys.stderr)
         return EXIT_BILLING
     write_report(run_dir, report)
     return 0
+
+
+def run_step(args: argparse.Namespace) -> int:
+    """``make rl-step``: R1 (one warmup episode, sampling only) then R2. Each run
+    does its own key load, budget guard and preflight; a 402 stops both."""
+    base = args.run_name or f"step-{time.strftime('%Y%m%d-%H%M%S')}"
+    r1 = argparse.Namespace(**vars(args))
+    r1.mode, r1.run_name, r1.group_size, r1.tasks = "r1", f"{base}/r1", 1, ["warmup"]
+    rc = run_one(r1)
+    if rc:
+        return rc
+    r2 = argparse.Namespace(**vars(args))
+    r2.mode, r2.run_name = "r2", f"{base}/r2"
+    return run_one(r2)
+
+
+def main(argv: list[str] | None = None) -> int:
+    from tinker_cookbook import model_info
+
+    args = build_parser().parse_args(argv)
+    if args.max_usd is None:
+        args.max_usd = 2.0 if args.allow_paid else 0.0
+    if args.renderer is None:
+        args.renderer = model_info.get_recommended_renderer_name(args.model)
+    if args.mode == "step":
+        return run_step(args)
+    return run_one(args)
 
 
 if __name__ == "__main__":
