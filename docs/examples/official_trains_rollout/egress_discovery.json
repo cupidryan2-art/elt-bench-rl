@@ -1,0 +1,108 @@
+{
+  "revocation_check_mode": "ENABLED",
+  "extra_egress_hosts": [
+    "crl3.digicert.com:80",
+    "crl4.digicert.com:80",
+    "sfc-my-ds1-02-customer-stage.s3.ap-southeast-5.amazonaws.com:443",
+    "crl.r2m04.amazontrust.com:80",
+    "crl.rootca1.amazontrust.com:80"
+  ],
+  "ok": true,
+  "final_probe": {
+    "login": [
+      "ELT_RL_SVC",
+      "ELT_RL_ROLE"
+    ],
+    "login_s": 1.74,
+    "large_result_rows": 200000,
+    "large_result_s": 0.93
+  },
+  "rounds": [
+    {
+      "round": 1,
+      "allowlist_size": 1,
+      "probe": {
+        "error": "DatabaseError: 250001 (08001): Failed to login: HTTP request failed after retries: login request. unexpected error: CRL validation failed"
+      },
+      "denied": {
+        "169.254.169.254:80": 7,
+        "metadata.google.internal:80": 2,
+        "crl3.digicert.com:80": 2
+      }
+    },
+    {
+      "round": 2,
+      "allowlist_size": 2,
+      "probe": {
+        "error": "DatabaseError: 250001 (08001): Failed to login: HTTP request failed after retries: login request. unexpected error: CRL validation failed"
+      },
+      "denied": {
+        "169.254.169.254:80": 7,
+        "metadata.google.internal:80": 2,
+        "crl4.digicert.com:80": 1
+      }
+    },
+    {
+      "round": 3,
+      "allowlist_size": 3,
+      "probe": {
+        "login": [
+          "ELT_RL_SVC",
+          "ELT_RL_ROLE"
+        ],
+        "login_s": 1.74,
+        "error": "InterfaceError: 252005: Failed to convert rows, cause: [Snowflake Exception] error getting next batch from stream: External error: Failed to communicate with Snowflake to get chunk data: error sending request: client error (Connect): tunnel error: unsuccessful, error code: 22"
+      },
+      "denied": {
+        "169.254.169.254:80": 7,
+        "metadata.google.internal:80": 2,
+        "sfc-my-ds1-02-customer-stage.s3.ap-southeast-5.amazonaws.com:443": 26
+      }
+    },
+    {
+      "round": 4,
+      "allowlist_size": 4,
+      "probe": {
+        "login": [
+          "ELT_RL_SVC",
+          "ELT_RL_ROLE"
+        ],
+        "login_s": 1.88,
+        "error": "InterfaceError: 252005: Failed to convert rows, cause: [Snowflake Exception] error getting next batch from stream: External error: Failed to communicate with Snowflake to get chunk data: error sending request: client error (Connect): unexpected error: CRL validation failed, error code: 22"
+      },
+      "denied": {
+        "169.254.169.254:80": 7,
+        "metadata.google.internal:80": 2,
+        "crl.r2m04.amazontrust.com:80": 1,
+        "crl.rootca1.amazontrust.com:80": 1
+      }
+    },
+    {
+      "round": 5,
+      "allowlist_size": 6,
+      "probe": {
+        "login": [
+          "ELT_RL_SVC",
+          "ELT_RL_ROLE"
+        ],
+        "login_s": 1.74,
+        "large_result_rows": 200000,
+        "large_result_s": 0.93
+      },
+      "denied": {
+        "169.254.169.254:80": 7,
+        "metadata.google.internal:80": 2
+      }
+    }
+  ],
+  "still_blocked": {
+    "https://huggingface.co/datasets/tttjjj/elt_bench": true,
+    "https://hf.co/": true,
+    "https://www.wikipedia.org/": true,
+    "http://example.com/": true
+  },
+  "never_allowed_seen": [
+    "169.254.169.254:80",
+    "metadata.google.internal:80"
+  ]
+}

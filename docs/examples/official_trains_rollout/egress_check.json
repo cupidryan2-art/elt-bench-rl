@@ -1,0 +1,29 @@
+{
+  "probe": {
+    "login": [
+      "ELT_RL_SVC",
+      "ELT_RL_ROLE"
+    ],
+    "login_s": 2.23,
+    "large_result_rows": 200000,
+    "large_result_s": 3.97
+  },
+  "allowed": {
+    "<account host>:443": 1,
+    "crl3.digicert.com:80": 2,
+    "crl4.digicert.com:80": 1,
+    "sfc-my-ds1-02-customer-stage.s3.ap-southeast-5.amazonaws.com:443": 4,
+    "crl.r2m04.amazontrust.com:80": 1,
+    "crl.rootca1.amazontrust.com:80": 1
+  },
+  "denied": {
+    "metadata.google.internal:80": 2,
+    "169.254.169.254:80": 7
+  },
+  "still_blocked": {
+    "https://huggingface.co/datasets/tttjjj/elt_bench": true,
+    "https://hf.co/": true,
+    "https://www.wikipedia.org/": true,
+    "http://example.com/": true
+  }
+}

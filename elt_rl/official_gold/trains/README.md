@@ -21,3 +21,10 @@ Interpretation choices (see docs/design_notes.md, Phase 4A, A6):
 | `has_double_sided_cars_in_3rd_position` | a car with `position = 3` and `sides = 'double'` |
 | `has_rectangular_shaped_head_cars` | the head car (`position = 1`) has `shape = 'rectangle'` |
 | `number_of_open_roof_car` | cars with `roof = 'none'` (no roof = open), 0 if none |
+
+Results: through Airbyte into a local Postgres (Phase 4A) and into Snowflake (Phase 4B,
+`validate --destination snowflake` and the scripted gold rollout through the full env)
+the solution scores 1.0; ELT-Bench's own evaluator passes stage 1 and stage 2 on the
+Snowflake result. Evidence: `docs/examples/official_trains_rollout/`. Use: environment
+testing only (scripted gold policy), never training data or prompts; see
+docs/design_notes.md, "Ground-truth hygiene".

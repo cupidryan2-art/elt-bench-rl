@@ -1,0 +1,95 @@
+{
+  "task": "trains",
+  "destination": "snowflake",
+  "time/create_namespace_s": 3.9,
+  "rollout_id": "<rollout id>",
+  "name_prefix": "rl_<rollout>_",
+  "namespace": "ELTRL_<ROLLOUT>.TRAINS",
+  "time/sandbox_start_s": 1.2,
+  "time/terraform_apply_s": 21.3,
+  "terraform_exit": 0,
+  "time/sync_s": 165.9,
+  "sync_summary": "sync finished\nrl_<rollout>_cars (job 15, succeeded) -> cars (airbyte): loaded 63 rows, table now has 63 rows\nrl_<rollout>_train (job 16, succeeded) -> train (airbyte): loaded 20 rows, table now has 20 rows",
+  "el_check": {
+    "cars": {
+      "rows": 63,
+      "expected_rows": 63,
+      "fingerprint_match": true,
+      "columns": [
+        "id",
+        "len",
+        "load_num",
+        "load_shape",
+        "position",
+        "roof",
+        "shape",
+        "sides",
+        "train_id",
+        "wheels"
+      ]
+    },
+    "train": {
+      "rows": 20,
+      "expected_rows": 20,
+      "fingerprint_match": true,
+      "columns": [
+        "direction",
+        "id"
+      ]
+    }
+  },
+  "time/dbt_run_s": 5.9,
+  "dbt_exit": 0,
+  "grade": {
+    "reward": 1.0,
+    "el_tables": {
+      "cars": true,
+      "train": true
+    },
+    "models": {
+      "trains": {
+        "correct": true,
+        "row_count_match": true,
+        "columns": {
+          "TRAIN_ID": true,
+          "DIRECTION": true,
+          "RUN_EAST_AND_HAS_LESS_THAN_4_CARS": true,
+          "HAS_MORE_THAN_2_LONG_CARS": true,
+          "HAS_DOUBLE_SIDED_CARS_IN_3RD_POSITION": true,
+          "HAS_RECTANGULAR_SHAPED_HEAD_CARS": true,
+          "NUMBER_OF_OPEN_ROOF_CAR": true
+        },
+        "missing_columns": []
+      }
+    },
+    "official_style/task_success": 1.0
+  },
+  "time/grade_s": 3.6,
+  "after_second_sync": {
+    "cars": {
+      "rows": 126,
+      "fingerprint_match": false
+    },
+    "train": {
+      "rows": 40,
+      "fingerprint_match": false
+    }
+  },
+  "grade_after_second_sync": {
+    "cars": false,
+    "train": false
+  },
+  "airbyte_resources_deleted": 5,
+  "time/cleanup_s": 1.6,
+  "leftovers": {
+    "airbyte": {
+      "connections": [],
+      "sources": [],
+      "destinations": []
+    },
+    "namespaces": [],
+    "containers": [],
+    "networks": []
+  },
+  "time/total_s": 262.5
+}

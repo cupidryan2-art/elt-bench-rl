@@ -1,0 +1,115 @@
+{
+  "task": "trains",
+  "policy": "empty",
+  "destination": "snowflake",
+  "el_backend": "airbyte 1.5.1",
+  "rollout_id": "<rollout id>",
+  "turns": 1,
+  "termination": "tool_stopped",
+  "steps": [
+    {
+      "step": "submit",
+      "seconds": 0.2,
+      "output_tail": "submitted"
+    }
+  ],
+  "files_written": 0,
+  "reward": 0.0,
+  "breakdown": {
+    "reward": 0.0,
+    "grade": 0.0,
+    "el": 0.0,
+    "t_model": 0.0,
+    "t_col": 0.0,
+    "live/reward": 0.0,
+    "replay/reward": 0.0,
+    "replay_mismatch": 0.0,
+    "official_style/task_success": 0.0,
+    "official_style/stage1_success": 0.0,
+    "official_style/models_passed_frac": 0.0,
+    "replay/el": 0.0,
+    "replay/t_model": 0.0,
+    "live/el": 0.0,
+    "live/t_model": 0.0,
+    "penalty/no_submit": 0.0,
+    "hidden_replay/ran": 0.0,
+    "hidden_replay/skipped": 1.0,
+    "el/cars": 0.0,
+    "el/train": 0.0,
+    "model/trains/exists": 0.0,
+    "model/trains/correct": 0.0,
+    "model/trains/col_frac": 0.0,
+    "model/trains/live_correct": 0.0
+  },
+  "el_tables": {
+    "cars": false,
+    "train": false
+  },
+  "models": {
+    "trains": {
+      "correct": false,
+      "columns": {
+        "TRAIN_ID": false,
+        "DIRECTION": false,
+        "RUN_EAST_AND_HAS_LESS_THAN_4_CARS": false,
+        "HAS_MORE_THAN_2_LONG_CARS": false,
+        "HAS_DOUBLE_SIDED_CARS_IN_3RD_POSITION": false,
+        "HAS_RECTANGULAR_SHAPED_HEAD_CARS": false,
+        "NUMBER_OF_OPEN_ROOF_CAR": false
+      }
+    }
+  },
+  "grading_times": {
+    "replay/time_namespace_s": 0.29,
+    "replay/time_sandbox_s": 0.83,
+    "replay/time_el_apply_s": 0.64,
+    "replay/time_grade_s": 1.64,
+    "replay/time_cleanup_s": 0.83,
+    "replay/time_s": 4.42,
+    "time/freeze_s": 0.2,
+    "time/grade_live_s": 1.61,
+    "time/replays_s": 4.42,
+    "time/grade_total_s": 6.03
+  },
+  "replay": {
+    "replay/reward": 0.0,
+    "replay/el": 0.0,
+    "replay/t_model": 0.0,
+    "replay/t_col": 0.0,
+    "replay/models_not_built_by_dbt": 0.0,
+    "replay/has_el_config": 1.0,
+    "replay/has_dbt_project": 0.0,
+    "replay/el_ok": 0.0,
+    "replay/el_apply_ok": 1.0,
+    "replay/dbt_ok": 0.0,
+    "replay/retried": 0.0
+  },
+  "freeze": {
+    "freeze/suspended": 1.0,
+    "freeze/artifacts_ok": 1.0,
+    "freeze/state_ok": 1.0,
+    "freeze/limit_hit": 0.0,
+    "freeze/retried": 0.0
+  },
+  "tool_counts": {
+    "tools/submit": 1.0,
+    "tools/syncs_ok": 0.0
+  },
+  "timings_s": {
+    "start (namespace + sandbox + egress proxy)": 3.42,
+    "episode/submit": 0.2,
+    "final_grade (live + replay)": 6.03,
+    "cleanup (sandbox, Airbyte, database)": 0.7,
+    "total": 10.36
+  },
+  "leftovers": {
+    "snowflake_databases": [],
+    "airbyte": {
+      "connections": [],
+      "sources": [],
+      "destinations": []
+    },
+    "containers": [],
+    "networks": []
+  }
+}

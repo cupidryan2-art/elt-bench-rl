@@ -1,0 +1,157 @@
+{
+  "task": "trains",
+  "policy": "duplicate_sync",
+  "destination": "snowflake",
+  "el_backend": "airbyte 1.5.1",
+  "rollout_id": "<rollout id>",
+  "turns": 14,
+  "termination": "tool_stopped",
+  "steps": [
+    {
+      "step": "bash: explore",
+      "seconds": 0.05,
+      "output_tail": ": Set to 1 if the train has rectangular-shaped head cars, 0 otherwise.\n      - name: number_of_open_roof_car\n        description: The number of open roof cars in the train, replace NULL values with 0."
+    },
+    {
+      "step": "bash: terraform apply",
+      "seconds": 11.11,
+      "output_tail": "nnection.train: Still creating... [00m10s elapsed]\nairbyte_connection.train: Creation complete after 11s [name=rl_<rollout>_train]\n\nApply complete! Resources: 5 added, 0 changed, 0 destroyed.\n"
+    },
+    {
+      "step": "run_sync",
+      "seconds": 86.94,
+      "output_tail": "ns_<id>_cars (job 27, succeeded) -> cars (airbyte): loaded 63 rows, table now has 63 rows\nrl_<rollout>_train (job 28, succeeded) -> train (airbyte): loaded 20 rows, table now has 20 rows"
+    },
+    {
+      "step": "run_sync",
+      "seconds": 47.51,
+      "output_tail": "s_<id>_cars (job 29, succeeded) -> cars (airbyte): loaded 63 rows, table now has 126 rows\nrl_<rollout>_train (job 30, succeeded) -> train (airbyte): loaded 20 rows, table now has 40 rows"
+    },
+    {
+      "step": "sql_query",
+      "seconds": 0.8,
+      "output_tail": "TABLE_NAME\tROW_COUNT\nCARS\t126\nTRAIN\t40\nTRAINS_raw__stream_cars\t126\nTRAINS_raw__stream_train\t40\n_airbyte_destination_state\t5\n(5 rows)"
+    },
+    {
+      "step": "bash: dbt run",
+      "seconds": 7.7,
+      "output_tail": "el in 0 hours 0 minutes and 3.42 seconds (3.42s).\n\u001b[0m06:49:32  \n\u001b[0m06:49:32  \u001b[32mCompleted successfully\u001b[0m\n\u001b[0m06:49:32  \n\u001b[0m06:49:32  Done. PASS=1 WARN=0 ERROR=0 SKIP=0 NO-OP=0 REUSED=0 TOTAL=1\n"
+    },
+    {
+      "step": "submit",
+      "seconds": 0.37,
+      "output_tail": "submitted"
+    }
+  ],
+  "files_written": 7,
+  "reward": 0.0,
+  "breakdown": {
+    "reward": 0.0,
+    "grade": 0.0,
+    "el": 0.0,
+    "t_model": 0.0,
+    "t_col": 0.0,
+    "live/reward": 0.0,
+    "replay/reward": 1.0,
+    "replay_mismatch": 0.0,
+    "official_style/task_success": 0.0,
+    "official_style/stage1_success": 0.0,
+    "official_style/models_passed_frac": 0.0,
+    "replay/el": 1.0,
+    "replay/t_model": 1.0,
+    "live/el": 0.0,
+    "live/t_model": 0.0,
+    "penalty/no_submit": 0.0,
+    "hidden_replay/ran": 0.0,
+    "hidden_replay/skipped": 1.0,
+    "el/cars": 0.0,
+    "el/train": 0.0,
+    "model/trains/exists": 1.0,
+    "model/trains/correct": 0.0,
+    "model/trains/col_frac": 0.0,
+    "model/trains/live_correct": 0.0
+  },
+  "el_tables": {
+    "cars": false,
+    "train": false
+  },
+  "models": {
+    "trains": {
+      "correct": false,
+      "columns": {
+        "TRAIN_ID": false,
+        "DIRECTION": false,
+        "RUN_EAST_AND_HAS_LESS_THAN_4_CARS": false,
+        "HAS_MORE_THAN_2_LONG_CARS": false,
+        "HAS_DOUBLE_SIDED_CARS_IN_3RD_POSITION": false,
+        "HAS_RECTANGULAR_SHAPED_HEAD_CARS": false,
+        "NUMBER_OF_OPEN_ROOF_CAR": false
+      }
+    }
+  },
+  "grading_times": {
+    "replay/time_namespace_s": 0.31,
+    "replay/time_sandbox_s": 0.98,
+    "replay/time_el_apply_s": 14.47,
+    "replay/time_el_sync_s": 99.19,
+    "replay/time_dbt_s": 5.59,
+    "replay/time_grade_s": 3.55,
+    "replay/time_cleanup_s": 0.86,
+    "replay/time_s": 125.39,
+    "time/freeze_s": 0.37,
+    "time/grade_live_s": 2.6,
+    "time/replays_s": 125.39,
+    "time/grade_total_s": 127.99
+  },
+  "replay": {
+    "replay/reward": 1.0,
+    "replay/el": 1.0,
+    "replay/t_model": 1.0,
+    "replay/t_col": 1.0,
+    "replay/models_not_built_by_dbt": 0.0,
+    "replay/has_el_config": 1.0,
+    "replay/has_dbt_project": 1.0,
+    "replay/el_ok": 1.0,
+    "replay/el_apply_ok": 1.0,
+    "replay/dbt_ok": 1.0,
+    "replay/retried": 0.0
+  },
+  "freeze": {
+    "freeze/suspended": 1.0,
+    "freeze/artifacts_ok": 1.0,
+    "freeze/state_ok": 1.0,
+    "freeze/limit_hit": 0.0,
+    "freeze/retried": 0.0
+  },
+  "tool_counts": {
+    "tools/bash": 3.0,
+    "tools/write_file": 7.0,
+    "tools/run_sync": 2.0,
+    "tools/sql_query": 1.0,
+    "tools/submit": 1.0,
+    "tools/syncs_ok": 2.0
+  },
+  "timings_s": {
+    "start (namespace + sandbox + egress proxy)": 1.04,
+    "episode/bash: explore": 0.05,
+    "episode/write_file": 0.28,
+    "episode/bash: terraform apply": 11.11,
+    "episode/run_sync": 134.45,
+    "episode/sql_query": 0.8,
+    "episode/bash: dbt run": 7.7,
+    "episode/submit": 0.37,
+    "final_grade (live + replay)": 127.99,
+    "cleanup (sandbox, Airbyte, database)": 0.76,
+    "total": 284.56
+  },
+  "leftovers": {
+    "snowflake_databases": [],
+    "airbyte": {
+      "connections": [],
+      "sources": [],
+      "destinations": []
+    },
+    "containers": [],
+    "networks": []
+  }
+}

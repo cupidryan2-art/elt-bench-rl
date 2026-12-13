@@ -432,3 +432,291 @@ A7. **Setup handoff.** `make snowflake-keygen`:
   `test_airbyte_backend_needs_no_service_to_construct`: the stub is gone.
 * `run_sync` keeps its error text "cannot read EL config"; it now reads
   `backend.sync_input` (the tfstate for Airbyte).
+
+## Phase 4B decisions (credentialed rollout on `trains`, graded on Snowflake)
+
+Part B ran everything against the real Snowflake account: key-pair service user
+`ELT_RL_SVC`, role `ELT_RL_ROLE`, warehouse `ELT_RL_WH`, created by
+`setup/snowflake_setup.sql` (run once by the account owner). Evidence, sanitized (no
+ground-truth values, no secrets, no account identifier, no absolute paths):
+[`docs/examples/official_trains_rollout/`](examples/official_trains_rollout/README.md).
+No Tinker calls were made in this phase.
+
+B1. **Key-pair login, and the sandbox reaches Snowflake only through the proxy.** Host:
+   `ELT_RL_SVC` / `ELT_RL_ROLE` log in with the RSA key in about 2 s (account in AWS
+   `ap-southeast-5`). In a credentialed sandbox, the login works through the proxy with
+   only the account host allowlisted, *if* revocation checks are off. That is the
+   default of snowflake-connector-python 5.x (Rust core): no OCSP at all, and CRL
+   checks only on request (`crl_check_mode`). We turn them on (`revocation_check_mode:
+   ENABLED`, fail closed) for the host connections and for dbt (`revocation_check_mode`
+   in the profile; dbt-snowflake 1.12 maps it to `crl_check_mode`). Then the sandbox
+   needs exactly five more hosts, found by `python -m elt_rl.official snowflake-egress`
+   (it runs a fixed probe, collects what the proxy refused, allows it, repeats):
+
+   | host:port | why |
+   |---|---|
+   | `crl3.digicert.com:80`, `crl4.digicert.com:80` | CRL distribution points of the account host's DigiCert chain (both are listed in the certificate; the connector tries crl3, then crl4) |
+   | `sfc-my-ds1-02-customer-stage.s3.ap-southeast-5.amazonaws.com:443` | result stage: query results larger than the first inline chunk are downloaded from S3 (a 200,000-row result came in chunks from there) |
+   | `crl.r2m04.amazontrust.com:80`, `crl.rootca1.amazontrust.com:80` | CRL distribution points of the S3 certificate chain (Amazon intermediate + root) |
+
+   Never allowed although requested: `169.254.169.254:80` and
+   `metadata.google.internal:80`, the connector's cloud-platform detection (also when
+   `platform_detection_timeout_seconds = 0`); refusing them costs nothing for key-pair
+   auth. After the change: `huggingface.co`, `hf.co`, `www.wikipedia.org` and
+   `example.com` are still refused (403). Plain-HTTP forwards to allowlisted hosts now
+   carry the allowed `Host` header and only GET / HEAD (closes domain fronting through
+   a CRL host's CDN). The hosts are account / region specific, so they live in
+   `config/snowflake.yaml` (`extra_egress_hosts`) and `make snowflake-egress` writes
+   them for a grader's account. Risk: Amazon rotates intermediate CAs
+   (`r2m01`–`r2m04`); with ENABLED a rotation fails closed and shows up as a proxy
+   deny + login error; re-run `make snowflake-egress` (or set ADVISORY).
+B2. **Airbyte → Snowflake with the same key.** `scripts/validate_official_trains.py
+   --destination snowflake` runs the gold Terraform (`destination_snowflake.tf`:
+   `key_pair_authentication { private_key = file("/workspace/.snowflake/rsa_key.p8") }`,
+   the key path, not the key) in a credentialed sandbox, syncs through the Airbyte API,
+   runs the gold dbt project *inside* the sandbox (dbt-snowflake through the proxy; the
+   Postgres variant needs a side container), grades, syncs again, cleans up. Result:
+   `cars` 63 / `train` 20 rows, normalized fingerprints equal to the source CSVs
+   (Snowflake's `FLOAT` / `NUMBER` and Postgres' `numeric` hash the same), reward 1.0,
+   7/7 columns; after a second sync 126 / 40 rows and EL fails; 5 Airbyte resources
+   deleted, database dropped, nothing left. Timings: database 3.9 s, sandbox 1.2 s,
+   `terraform apply` 21.3 s, sync 165.9 s, dbt 5.9 s, grade 3.6 s, cleanup 1.6 s,
+   total 262.5 s. Airbyte job start-up dominates (each connection's job takes 50–90 s
+   for 63 or 20 rows). The destination connector runs in Airbyte's own pods (direct
+   internet), not through our proxy.
+B3. **Replay through Airbyte in the env.** `ExtractLoadBackend` got three replay hooks:
+   `replay_files(artifacts, old_ns, new_ns)`, `replay_apply_command` and
+   `replay_needs_task_files`. For `AirbyteBackend`:
+   * the submitted `elt/*.tf` files are moved to the replay's namespace by replacing
+     whole identifiers that contain the rollout id: the name prefix `rl_<id>_` →
+     `rl_<id>_rp_` and the database `ELTRL_<ID>` → `ELTRL_<ID>_RP` (case kept; the task
+     schema `TRAINS` and the account are unchanged). Terraform that reads
+     `/workspace/config.yaml` instead also works: the replay sandbox gets the task's
+     agent-visible files with config.yaml rendered for the replay namespace;
+   * `terraform init && terraform apply` runs in a fresh credentialed sandbox whose
+     proxy guard only accepts the replay's prefix; the tfstate it writes is synced by
+     the host; `dbt run` with our profile; graded with dbt-built models only;
+   * the replay's Airbyte resources are deleted with its prefix + tfstate, then its
+     database is dropped (also on errors);
+   * `ELTEnvConfig.credentialed` (= `el_backend == "airbyte"`) builds the network
+     policy per namespace (`official.tasks.credentialed_policy`: adapter egress hosts
+     + AirbyteGuard with prefix, connector definitions, the task's flat-file URLs,
+     injected Airbyte credentials) and renders config.yaml with
+     `render_airbyte_config`; `official:<task>` task names load official tasks with
+     their host-only data.
+
+   The agent's own tfstate is never copied (it is not an artifact). An agent that
+   builds its names in a way the rewrite cannot see (e.g. `"rl_${var.a}${var.b}"` from
+   pieces) fails the replay; the prompt already says the pipeline is re-run.
+
+   **Hidden-data replay for `trains`: skipped** (`hidden_replay/skipped = 1`). It is not
+   straightforward: the `cars` source is the published custom connector whose
+   `url_base` (`http://elt-api:5005`) is baked into a definition shared by all
+   rollouts, and `train` is a public Google Drive URL that Airbyte's pods fetch
+   themselves. A perturbed replay would need a second connector definition and API
+   container, a file server reachable from Airbyte's kind cluster, a rewrite of the
+   agent's source definition ids and URLs (beyond the namespace rewrite above), and a
+   gold run on Snowflake per variant for its ground truth. The replay alone stays the
+   anti-hard-coding defense for official tasks (reward_hacking row 4).
+B4. **Credentialed gold rollout = 1.0** (`scripts/official_rollout.py --policy gold`,
+   [evidence](examples/official_trains_rollout/README.md)). The scripted policy
+   (`scripted.official_policy_messages`) does what an agent would: reads
+   `data_model.yaml`, writes 5 Terraform files + 2 dbt files, `terraform apply`,
+   `run_sync`, one `sql_query`, `dbt run`, `submit`. Reward 1.0 = EL 2/2 + T_model 1/1
+   + T_col 7/7, live and replay; termination `tool_stopped` (submit), 13 turns. Wall
+   clock 289.7 s: start 6.8, apply 18.8, `run_sync` 118.7, `sql_query` 1.8, `dbt run`
+   11.0, submit + freeze 0.4, live grade 3.5, replay 121.6 (apply 13.0, sync 96.8,
+   dbt 5.7, grade 3.5), official evaluator 5.9, cleanup 0.8. About 75 % of the time
+   is Airbyte job overhead; for RL this means ~5 minutes per trajectory and ~2 of
+   them in grading, so `max_concurrent_replays` and the group size, not the model,
+   bound the throughput.
+B5. **Official cross-check agrees.** `elt_rl/official/official_eval.py` copies
+   ELT-Bench's `eva_stage1.py`, `eva_stage2.py`, `db_connectors.py`, `table.json`,
+   `sort_key.json` and `sql/trains/` unchanged into a scratch folder, and runs them in
+   their own venv (their pins: `numpy<2`, pandas, the Snowflake connector; the
+   Databricks / Redshift drivers left out) against the live database, before cleanup.
+   The credential file holds the key's path (`private_key_file`, `SNOWFLAKE_JWT`),
+   not the key. Stage 1: `Success: trains schema and tables verified` (cars, train);
+   stage 2 (rule `typed`, sort key `train_id`): `trains` match, 7/7 columns. Our
+   official-style score 1.0, our strict reward 1.0: no difference, because the gold
+   output is exact (0/1 flags, counts, unchanged strings). Where they would differ is
+   documented above ("Why our grader is stricter").
+B6. **Negative controls on Snowflake.** `empty` → 0.0 (10.4 s). `duplicate_sync` → 0.0:
+   raw counts 126 / 40, fingerprints wrong, EL 0; the model built on duplicated rows
+   has 40 rows instead of 20, so every column fails (on the toy tasks some columns
+   survived and the reward was 0.03–0.04). The replay of the same submission (one
+   sync) scores 1.0 alone; the combined credit is 0 because credit needs live AND
+   replay.
+B7. **Cleanup and cost.** After every run: no `ELTRL_*` database, no `rl_*` Airbyte
+   resource, no sandbox container or internal network. Credits: the service role
+   cannot read `WAREHOUSE_METERING_HISTORY` / `ACCOUNT_USAGE` (needs ACCOUNTADMIN or
+   MONITOR USAGE) and cannot `ALTER WAREHOUSE ... SUSPEND` (needs OPERATE); we did not
+   add those grants, because the agent holds this key. `scripts/snowflake_usage.py`
+   estimates from the service user's own query history (all 1,097 queries since its
+   first login at 14:05 local, including Airbyte's): 8 warehouse running sessions,
+   at most 1,542 s, **≤ 0.43 compute credits** at the X-SMALL rate, plus 0.016
+   cloud-services credits reported. Two surprises: the warehouse reports type and
+   size **`ADAPTIVE`** to the service role (not `X-Small` as the setup SQL requested;
+   auto-suspend is not visible), so Snowflake may bill it differently; and the exact
+   number needs the admin query printed by the script (ACCOUNT_USAGE lags up to ~3 h).
+   This includes everything Phase 4B ran: 8 egress probes, the B2 validation, three
+   gold rollouts (one ended in the OrbStack crash right after its database was
+   created, one completed its episode and replay but lost its report to a bug in the
+   evaluator call, one complete), the two negative controls and the live self-check tests.
+B8. **Shared-key risk: design only, not implemented** (next subsection).
+B9. **One command for graders.** `make official-rollout`: `official-setup` (fetch,
+   sources, connector), `snowflake-egress` (writes the account's extra hosts),
+   `scripts/official_rollout.py --policy gold --official-eval`, then, if
+   `TINKER_API_KEY` is in `.env`, `make official-agent-rollout` = `python -m
+   elt_rl.train r1 --tasks official:trains` (one model episode, sampling only, with
+   the same budget guard, 402 stop and transcripts as `make rl-step`). `train.py`
+   switches the env to credentialed mode when the tasks are `official:<task>`, and
+   refuses a mix of toy and official tasks in one run. The manual steps (Airbyte
+   install, keygen, setup SQL in Snowsight, `account:`) are in the README. The agent
+   rollout was not run here (no Tinker calls in this phase).
+
+### B8. Shared-key risk and the better design (not implemented)
+
+**The risk today.** In credentialed mode the sandbox holds the service user's private
+key (`/workspace/.snowflake/rsa_key.p8`), because the agent runs dbt-snowflake (and
+its Terraform reads the key for the Airbyte destination). Every rollout uses the same
+user and role `ELT_RL_ROLE`, which may create databases and owns every `ELTRL_*`
+database. So an agent can, from its sandbox, through the allowed Snowflake host:
+
+* read, rewrite or drop a sibling rollout's `ELTRL_*` database (another trajectory of
+  the same group, or a replay running at the same time), changing *its* reward;
+* create databases outside the per-rollout naming (they are still owned by the role,
+  so `cleanup()` would miss them unless they start with `ELTRL_`);
+* copy the key out in its own artifacts or tool output (the key then sits in our
+  transcripts; it does not leave the host through the proxy except to Snowflake).
+
+The egress proxy limits *where* the sandbox can connect, not *what* the role may do
+once connected. The grader reads only the rollout's own database, and `sql_query`
+is guarded, but dbt and Terraform in the sandbox are not.
+
+**Better design: the key stays on the host.**
+
+1. *Host-side `run_dbt` tool.* The agent writes its dbt project in `/workspace/elt/`
+   as now, but cannot run dbt against Snowflake itself. A new tool `run_dbt(args)`
+   copies the project (the same allowlist as the replay: the dbt project only, no
+   `profiles.yml`) into a separate, short-lived **runner** container that has the
+   key and our profile for the rollout's namespace, runs
+   `dbt run|build|test|compile|ls` there (no `--profiles-dir`, no `run-operation`
+   with arbitrary macros unless allowed), and returns stdout and `target/` artefacts
+   (`run_results.json`, compiled SQL) to the agent's workdir. The runner has no
+   agent code beyond the dbt project and dies after each call.
+2. *`sql_query` stays host-side and read-only* (sqlglot guard + pinned session +
+   timeout), as today.
+3. *Airbyte stays host-side too:* the guard already injects the Airbyte password;
+   the destination's private key would be injected the same way (the agent's
+   Terraform names the destination, the host/proxy fills `credentials`), so no key
+   file is ever written into the sandbox. The sandbox then needs no Snowflake egress
+   at all: its allowlist shrinks to the Airbyte API.
+4. *Per-rollout privileges.* Even host-side, every runner should hold only its own
+   rollout's rights: either (a) a role + user per rollout, created by an admin role
+   at episode start (`CREATE ROLE ELTRL_<ID>_ROLE; GRANT OWNERSHIP ON DATABASE ...;
+   CREATE USER ... TYPE = SERVICE RSA_PUBLIC_KEY = ...`, two to four statements
+   and one fresh key pair per rollout, dropped at cleanup), or (b) a fixed **pool** of
+   N service users / roles (N = maximum concurrent rollouts + replays, e.g. 12),
+   leased per rollout, each with `OWNERSHIP` of only the databases of its current
+   lease, re-granted at lease time. (a) is the cleanest isolation; (b) avoids user
+   churn and key generation per episode and works for parallel training as long as
+   leases are released reliably (cleanup already runs for every rollout).
+
+**Trade-offs vs ELT-Bench ("the agent runs dbt itself").**
+
+| | agent runs dbt in its sandbox (ELT-Bench, our current state) | host-side `run_dbt` runner |
+|---|---|---|
+| fidelity to the benchmark | same as the official harness: free shell, any dbt flag, `dbt debug`, packages | the agent learns a tool call instead of a shell command; flags and subcommands are a whitelist |
+| key exposure | key in every sandbox; one leaked key = all rollouts' data | key never in an agent-controlled process |
+| cross-rollout tampering | possible with a shared role (row 17) | impossible with per-rollout roles; with a shared role only through dbt SQL in the runner, which still needs (4) |
+| egress | Snowflake host + CRL + stage host must be allowlisted | sandbox needs only the Airbyte API (no internet at all) |
+| exfiltration through allowed hosts | Snowflake stages / external functions reachable | not reachable from the sandbox |
+| cost / latency | one container per rollout | + one runner start per `run_dbt` (~1–2 s) |
+| what can still go wrong | agent `dbt` hooks / macros run arbitrary SQL with full role rights | hooks still run SQL, but only with the rollout's own rights |
+| training signal | identical rewards (the replay already runs dbt host-controlled) | identical rewards; the replay path already *is* a host-side dbt run |
+
+Recommendation for real RL training at scale: host-side `run_dbt` + per-rollout
+roles from a pool (b). For benchmark-faithful evaluation of a fixed model, keep the
+ELT-Bench setup, run rollouts **sequentially**, and accept the shared key.
+
+### Infrastructure incident
+
+During the first B4 attempt OrbStack's VM manager crashed (`Daemon exited: signal 11`
+right after `vmnet start timed out` while Docker created the sandbox's internal
+network). Our start path dropped the new database at once; the proxy container and
+network it had created were removed with `make clean-sandboxes` after `orb start`.
+Airbyte's node came back by itself (API healthy after 65 s); `elt-api` and
+`elt-rl-pgdest` were started again. Risk for long runs: every credentialed sandbox
+creates one internal network, and OrbStack's network setup can fail under load; the
+env treats such a failure as an infra error (retried once, then the trajectory is
+dropped), which is the right behaviour, but a VM crash takes all running rollouts
+with it.
+
+### Account defaults the service role inherits (found in B7)
+
+`ELT_RL_ROLE` also has whatever the trial account grants to `PUBLIC`: among others
+`USE AI FUNCTIONS` and `SNOWFLAKE.CORTEX_USER` (Cortex LLM functions, billed in
+credits), `USAGE` on the role `SNOWFLAKE_LEARNING_ROLE` (CREATE SCHEMA in
+`SNOWFLAKE_LEARNING_DB`), compute-pool and PyPI repository usage. With the key in the
+sandbox, an agent could ask a Cortex model for help or write outside `ELTRL_*`. We did
+not change the account. Recommendation for an RL account (as ACCOUNTADMIN; affects
+every user of the account): `REVOKE USE AI FUNCTIONS ON ACCOUNT FROM ROLE PUBLIC;
+REVOKE DATABASE ROLE SNOWFLAKE.CORTEX_USER FROM ROLE PUBLIC; REVOKE ROLE
+SNOWFLAKE_LEARNING_ROLE FROM ROLE PUBLIC;` (reward_hacking row 19). The B8 design
+removes the issue for the agent, because the key leaves the sandbox.
+
+### Test changes required by Phase 4B
+
+* `test_snowflake_adapter.py` unchanged; the dbt profile and host connection now carry
+  `revocation_check_mode` / `crl_check_mode` (new tests in `tests/test_phase4b.py`).
+* `ELTRollout._start_sandbox` takes the task (the network policy depends on it).
+* The replay's info metrics gained per-stage timings (`replay/time_*`) and
+  `replay/el_apply_ok`; `replay/has_el_config` is now "any EL config file present"
+  (for Airbyte the bundle's own stub `elt/main.tf` counts, so `empty` shows 1.0 there
+  while its replay EL still fails).
+* New: `tests/test_phase4b.py` (10 tests: Terraform rewrite, replay hooks, settings,
+  credentialed policy, official scripted policies, official tasks in the builder and
+  the training CLI), `test_plain_http_forward_pins_host_header`, and the live
+  `test_sandbox_reaches_snowflake_only_through_the_proxy`.
+
+### Deviations from the Phase 4B spec
+
+* **Warehouse not suspended by us, credits estimated, not metered**: the service role
+  lacks OPERATE and MONITOR USAGE (B7); the admin query is in
+  `docs/examples/official_trains_rollout/snowflake_usage.json`.
+* **The warehouse is `ADAPTIVE`**, not X-SMALL, as far as the service role can see.
+* **Hidden replay skipped** for `trains` (B3).
+* **Official evaluator dependencies**: its `requirements.txt` minus the Databricks and
+  Redshift drivers, in a separate venv; the scripts themselves unchanged.
+* **Extra hardening not asked for**: plain-HTTP forwards to non-Airbyte hosts are
+  GET / HEAD only with a pinned `Host` (row 18).
+* **No model rollout on `trains`**: the plumbing (`make official-agent-rollout`) is
+  ready, but this phase made no Tinker calls.
+
+## Ground-truth hygiene
+
+* Only the grader reads ground truth: `grader.load_ground_truth` on the host, from
+  `data/official/<task>/_private/` (never copied or mounted into a sandbox, excluded
+  from `agent_visible_files()`), and `elt_rl/official/official_eval.py`, which copies
+  the CSV into a scratch folder for the official evaluator and deletes it after the
+  run. Nobody prints it: no `cat`, `head`, `less` or `print` of a ground-truth file
+  or of its values in terminals, logs, docs, commit messages or the evidence bundle.
+  Reports contain only pass/fail per table and column, row counts and column names
+  (`stage2.json` of the official evaluator holds column names only).
+* **Disclosure (Phase 4A):** while checking the download of `trains`' ground truth,
+  `head -3` printed its header and first two rows to a terminal. That was a
+  mistake under this rule. Why the `trains` gold solution is still valid:
+  1. it was written from `data_model.yaml` alone (the column descriptions), and its
+     interpretation choices are documented in `elt_rl/official_gold/trains/README.md`
+     with the description sentence each one follows;
+  2. it is used only to test the environment (the scripted gold policy, B2/B4 here),
+     never as training data, never in a prompt, and never to tune the grader;
+  3. a model trained with this env never sees it: gold files live in
+     `elt_rl/official_gold/`, which is not part of any sandbox;
+  4. the two rows printed do not determine the model: 20 rows, 7 columns, of which
+     5 are derived flags computed by SQL over 63 `cars` rows; the check that matters,
+     ELT-Bench's own evaluator, scores the gold result as a pass (B5).
+* Since then: no ground-truth file was opened in a terminal or editor during
+  Phase 4B; the secret scan (self-checks) also looks for ground-truth values in git
+  history and in `docs/examples/`, comparing in memory without printing them.
