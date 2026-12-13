@@ -11,6 +11,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 
 from elt_rl.destinations.base import DestinationAdapter, Fingerprint, Namespace
+from elt_rl.el_cache import ELResultCache
 from elt_rl.tasks.loader import TaskBundle
 
 
@@ -89,6 +90,19 @@ class ExtractLoadBackend(ABC):
 
         Raises ELConfigError for agent mistakes (shown to the agent as tool output).
         """
+
+    def replay_sync(
+        self,
+        task: TaskBundle,
+        namespace: Namespace,
+        config_text: str,
+        cache: ELResultCache | None = None,
+    ) -> bool:
+        """The grader's sync into a replay's fresh namespace. Returns True when the
+        raw zone came from ``cache`` instead of a load. Default: no cache, because
+        a backend must be able to key on everything its load depends on."""
+        self.sync(task, namespace, config_text)
+        return False
 
     def expected_fingerprints(self, task: TaskBundle) -> dict[str, Fingerprint] | None:
         """Expected raw-table fingerprints after one correct sync, keyed by source

@@ -20,6 +20,7 @@ Grading (Phase 2):
   rollout timeout): live grade of the frozen state, replay of the submitted
   pipeline in a fresh namespace + sandbox, and (tasks with a gold solution)
   a replay on hidden perturbed source data; see :meth:`ELTRollout.final_grade`.
+  A live grade of 0 skips both replays: they can only remove credit.
   Without ``submit`` the reward is the grade minus ``no_submit_penalty``.
 
 Infrastructure errors (Phase 3): a Docker-level failure that the sandbox did not
@@ -77,6 +78,7 @@ from elt_rl.destinations.base import DestinationAdapter, Namespace
 from elt_rl.destinations.duckdb_adapter import DuckDBAdapter
 from elt_rl.el_backends.base import ExtractLoadBackend
 from elt_rl.el_backends.local_loader import LocalLoaderBackend
+from elt_rl.el_cache import shared_cache
 from elt_rl.health import group_health_metrics
 from elt_rl.prompts import initial_messages
 from elt_rl.sandbox.local_docker import (
@@ -139,11 +141,20 @@ class ELTEnvConfig:
     replay: bool = True  # re-run the submitted pipeline in a fresh namespace (H2)
     hidden_replay: bool = True  # ... and on hidden perturbed data, if a gold exists (H3)
     replay_dbt_timeout: int = 300
+    # Step 5: a credit needs the live grade and every replay to agree, so when the
+    # live grade is 0 the replays cannot change the reward: skip them.
+    skip_replay_when_live_zero: bool = True
     # Replay EL step that runs in the sandbox (Airbyte: terraform init + apply).
     replay_apply_timeout: int = 900
     max_artifact_bytes: int = 8 * 1024 * 1024
     grader_timeout_s: float = 900.0
     max_concurrent_replays: int = 4
+    # Step 5: let replays reuse the raw zone an earlier replay of the identical EL
+    # config loaded (local loader only; elt_rl/el_cache.py). Off by default: the
+    # local load takes milliseconds, so there is little to save (docs/efficiency.md).
+    el_cache: bool = False
+    # Airbyte sync jobs one run_sync (or replay) runs at once; 1 = sequential.
+    airbyte_job_concurrency: int = 2
     # Groups whose sandboxes run at the same time in one process (Phase 2 D3:
     # 2 groups x 4 + 4 replays <= 12 sandboxes in OrbStack's 8 GiB).
     max_concurrent_groups: int = 2
@@ -214,7 +225,7 @@ def make_backend(config: ELTEnvConfig, adapter: DestinationAdapter) -> ExtractLo
     if config.el_backend == "airbyte":
         from elt_rl.el_backends.airbyte import AirbyteBackend
 
-        return AirbyteBackend(adapter)
+        return AirbyteBackend(adapter, job_concurrency=config.airbyte_job_concurrency)
     raise ValueError(f"unknown EL backend {config.el_backend!r}")
 
 
@@ -590,8 +601,15 @@ class ELTRollout:
                     else:
                         sync_text = self.artifacts[backend.config_path].decode(errors="replace")
                     t = time.monotonic()
-                    await asyncio.to_thread(backend.sync, task, ns, sync_text)
+                    hit = await asyncio.to_thread(
+                        backend.replay_sync,
+                        task,
+                        ns,
+                        sync_text,
+                        shared_cache() if cfg.el_cache else None,
+                    )
                     info["time_el_sync_s"] = time.monotonic() - t
+                    info["el_cache_hit"] = float(hit)
                     info["el_ok"] = 1.0
                 except Exception as e:  # the submitted config fails on fresh data
                     logger.info("%s replay %s: EL failed: %s", self.rollout_id, suffix, e)
@@ -668,9 +686,10 @@ class ELTRollout:
 
         jobs: dict[str, Any] = {}
         hidden_ran = False
-        if cfg.replay:
+        skip = cfg.skip_replay_when_live_zero and live.reward == 0.0
+        if cfg.replay and not skip:
             jobs["replay"] = (self.task, gt, "rp")
-        if cfg.hidden_replay and hidden_data.has_gold(self.task):
+        if cfg.hidden_replay and not skip and hidden_data.has_gold(self.task):
             variant = await asyncio.to_thread(hidden_data.hidden_variant, self.task)
             jobs["hidden"] = (variant.task, variant.ground_truth, "hd")
             hidden_ran = True
@@ -712,7 +731,8 @@ class ELTRollout:
         for label, _, info in done:
             for k, v in info.items():
                 metrics[f"{label}/{k}"] = v
-        if cfg.hidden_replay and not hidden_ran:
+        metrics["replay/skipped_live_zero"] = float(skip and cfg.replay)
+        if cfg.hidden_replay and not hidden_ran and not skip:
             # Official tasks have no gold solution to compute hidden ground truth.
             metrics["hidden_replay/skipped"] = 1.0
         metrics["hidden_replay/ran"] = float(hidden_ran)

@@ -31,6 +31,8 @@ SNOWFLAKE_DESTINATION_DEFINITION = "424892c4-daac-4491-b35d-c6688ba547ba"
 POSTGRES_DESTINATION_DEFINITION = "25c5221d-dce2-4163-ade9-739ef790f503"
 
 TERMINAL_JOB_STATES = {"succeeded", "failed", "cancelled", "incomplete"}
+# Seconds between job status requests to the local Airbyte (docs/efficiency.md).
+JOB_POLL_S = 1.0
 
 
 class AirbyteError(RuntimeError):
@@ -67,9 +69,15 @@ class AirbyteCredentials:
 
 
 class AirbyteClient:
-    def __init__(self, creds: AirbyteCredentials | None = None, timeout: float = 120.0):
+    def __init__(
+        self,
+        creds: AirbyteCredentials | None = None,
+        timeout: float = 120.0,
+        poll_s: float = JOB_POLL_S,
+    ):
         self.creds = creds or AirbyteCredentials.load()
         self.timeout = timeout
+        self.poll_s = poll_s
         self._workspace_id: str | None = None
 
     # --- transport ---------------------------------------------------------------
@@ -211,7 +219,7 @@ class AirbyteClient:
     def jobs_for(self, connection_id: str) -> list[dict]:
         return self.public("GET", f"/jobs?connectionId={connection_id}&limit=100").get("data") or []
 
-    def wait_job(self, job_id: int, timeout: float = 900.0, poll: float = 3.0) -> dict:
+    def wait_job(self, job_id: int, timeout: float = 900.0) -> dict:
         deadline = time.monotonic() + timeout
         while True:
             j = self.job(job_id)
@@ -221,12 +229,12 @@ class AirbyteClient:
                 with contextlib.suppress(AirbyteError):
                     self.public("DELETE", f"/jobs/{job_id}")
                 raise AirbyteError(f"job {job_id} did not finish within {timeout:.0f}s")
-            time.sleep(poll)
+            time.sleep(self.poll_s)
 
-    def wait_idle(self, connection_id: str, timeout: float = 900.0, poll: float = 3.0) -> None:
+    def wait_idle(self, connection_id: str, timeout: float = 900.0) -> None:
         """Wait until no job of the connection is pending / running."""
         deadline = time.monotonic() + timeout
         while any(j.get("status") not in TERMINAL_JOB_STATES for j in self.jobs_for(connection_id)):
             if time.monotonic() > deadline:
                 raise AirbyteError(f"connection {connection_id} still busy after {timeout:.0f}s")
-            time.sleep(poll)
+            time.sleep(self.poll_s)

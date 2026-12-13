@@ -18,6 +18,8 @@ EL backend is the only writer of the raw zone.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 
 import duckdb
@@ -31,9 +33,12 @@ from elt_rl.el_backends.base import (
     StreamResult,
     SyncReport,
 )
+from elt_rl.el_cache import ELResultCache, file_sha256
 from elt_rl.tasks.loader import TaskBundle
 
 SYNC_MODES = ("overwrite", "append")
+# Bump when sync() changes what it writes.
+CACHE_KEY_VERSION = 1
 _IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
 
 
@@ -120,6 +125,50 @@ class LocalLoaderBackend(ExtractLoadBackend):
                     )
                 )
         return report
+
+    def replay_cache_key(self, task: TaskBundle, config_text: str) -> str:
+        """Identity of one load into an empty raw zone: what :meth:`sync` reads.
+
+        Raises ELConfigError on an invalid config, like :meth:`sync`. Stream order
+        is normalized (destination tables are unique, so streams are independent);
+        everything else, including the case of names and the sync mode, is kept.
+        """
+        streams = parse_el_config(config_text, task)
+        sources = []
+        for t in sorted(task.source_tables, key=lambda t: t.name):
+            reader, path = source_reader(task, t)
+            sources.append([t.name, reader, file_sha256(path)])
+        doc = {
+            "version": CACHE_KEY_VERSION,
+            "loader": self.name,
+            "duckdb": duckdb.__version__,
+            "streams": sorted(streams, key=lambda s: s["destination_table"].lower()),
+            "sources": sources,
+        }
+        return hashlib.sha256(json.dumps(doc, sort_keys=True).encode()).hexdigest()
+
+    def replay_sync(
+        self,
+        task: TaskBundle,
+        namespace: Namespace,
+        config_text: str,
+        cache: ELResultCache | None = None,
+    ) -> bool:
+        adapter = self.adapter
+        # A cached result is a whole raw zone: only valid for an empty one.
+        if cache is None or adapter.list_tables(namespace, namespace.raw_schema):
+            self.sync(task, namespace, config_text)
+            return False
+        key = self.replay_cache_key(task, config_text)
+        hit = cache.lookup(key)
+        if hit is not None:
+            adapter.replace_raw(namespace, hit)
+            return True
+        self.sync(task, namespace, config_text)
+        # Do not keep a result if a source file changed while it was being read.
+        if self.replay_cache_key(task, config_text) == key:
+            cache.store(key, namespace.details["raw_database"])
+        return False
 
     def expected_fingerprints(self, task: TaskBundle) -> dict[str, Fingerprint] | None:
         """What each raw table must contain after one correct sync: the source file

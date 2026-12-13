@@ -15,9 +15,10 @@ Per rollout:
 * **Name prefix** ``rl_<rollout_id>_`` for every source / destination / connection
   (:meth:`name_prefix`); the rollout id is unique, so prefixes never collide.
 * ``run_sync`` -> :meth:`sync` with the rollout's ``elt/terraform.tfstate``: the
-  ``airbyte_connection`` resources in it (owned ones only) are synced one by one; the
-  backend waits for a job already running on a connection, then starts a new job, so
-  each ``run_sync`` is exactly one more sync per connection. With
+  ``airbyte_connection`` resources in it (owned ones only) are synced, up to
+  ``job_concurrency`` at a time; the backend waits for a job already running on a
+  connection, then starts a new job, so each ``run_sync`` is exactly one more sync
+  per connection. A ``run_sync`` that raises cancels the jobs it started. With
   ``full_refresh_append`` (the official default) a second sync appends every row
   again: duplicate syncs stay visible, as in ELT-Bench.
 * :meth:`cleanup_namespace` at episode end (and after replays): deletes the
@@ -51,6 +52,8 @@ from elt_rl.tasks.loader import TaskBundle
 logger = logging.getLogger(__name__)
 
 TFSTATE_PATH = "elt/terraform.tfstate"
+# Sync jobs one run_sync may run at once; 1 = one connection after the other.
+JOB_CONCURRENCY = 2
 NAME_PREFIX_ROOT = "rl_"
 # Replay: apply the submitted Terraform in the replay sandbox (offline provider mirror),
 # creating the replay's own Airbyte resources; logs only on failure.
@@ -167,10 +170,12 @@ class AirbyteBackend(ExtractLoadBackend):
         adapter: DestinationAdapter,
         client: AirbyteClient | None = None,
         job_timeout_s: float = 900.0,
+        job_concurrency: int = JOB_CONCURRENCY,
     ):
         super().__init__(adapter)
         self._client = client
         self.job_timeout_s = job_timeout_s
+        self.job_concurrency = max(1, job_concurrency)
 
     @property
     def client(self) -> AirbyteClient:
@@ -241,24 +246,42 @@ class AirbyteBackend(ExtractLoadBackend):
     def sync_connections(
         self, namespace: Namespace, connection_ids: Iterable[str]
     ) -> list[ConnectionSync]:
-        out = []
+        """One new sync per listed connection, in batches of ``job_concurrency``.
+        Job start-up dominates a small sync, so two jobs together take little longer
+        than one. A connection listed twice goes into two batches (two syncs)."""
+        batches: list[list[str]] = []
         for cid in connection_ids:
-            conn = self.client.get("connections", cid) or {}
-            r = ConnectionSync(cid, str(conn.get("name", "")))
-            r.streams = [
-                s.get("name", "") for s in (conn.get("configurations") or {}).get("streams") or []
-            ]
-            t0 = time.monotonic()
-            # One more sync per call: wait for a job the agent may have started itself.
-            self.client.wait_idle(cid, timeout=self.job_timeout_s)
-            job = self.client.start_sync(cid)
-            r.job_id = int(job["jobId"])
-            done = self.client.wait_job(r.job_id, timeout=self.job_timeout_s)
-            r.status = str(done.get("status"))
-            r.rows_synced = int(done.get("rowsSynced") or 0)
-            r.seconds = time.monotonic() - t0
-            out.append(r)
-        return out
+            if not batches or len(batches[-1]) >= self.job_concurrency or cid in batches[-1]:
+                batches.append([])
+            batches[-1].append(cid)
+        return [r for batch in batches for r in self._sync_batch(batch)]
+
+    def _sync_batch(self, connection_ids: list[str]) -> list[ConnectionSync]:
+        started: list[tuple[ConnectionSync, float]] = []
+        try:
+            for cid in connection_ids:
+                conn = self.client.get("connections", cid) or {}
+                r = ConnectionSync(cid, str(conn.get("name", "")))
+                streams = (conn.get("configurations") or {}).get("streams") or []
+                r.streams = [s.get("name", "") for s in streams]
+                t0 = time.monotonic()
+                # One more sync per call: wait for a job the agent may have started itself.
+                self.client.wait_idle(cid, timeout=self.job_timeout_s)
+                r.job_id = int(self.client.start_sync(cid)["jobId"])
+                started.append((r, t0))
+            for r, t0 in started:
+                done = self.client.wait_job(r.job_id, timeout=self.job_timeout_s)
+                r.status = str(done.get("status"))
+                r.rows_synced = int(done.get("rowsSynced") or 0)
+                r.seconds = time.monotonic() - t0
+        except BaseException:
+            # No job of a failed call may keep writing into the namespace.
+            for r, _ in started:
+                if r.status == "not started":
+                    with contextlib.suppress(AirbyteError):
+                        self.client.public("DELETE", f"/jobs/{r.job_id}")
+            raise
+        return [r for r, _ in started]
 
     def _report(self, namespace: Namespace, results: list[ConnectionSync]) -> SyncReport:
         report = SyncReport()

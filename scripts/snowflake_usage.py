@@ -1,23 +1,26 @@
-"""Estimate the Snowflake credits this project used, as the service user.
+"""Snowflake usage of the service user, and how to get the billed credits.
 
     uv run python scripts/snowflake_usage.py [--hours 48] [--out runs/phase4b/usage.json]
 
-`ELT_RL_ROLE` cannot read `SNOWFLAKE.ACCOUNT_USAGE` or the
-`WAREHOUSE_METERING_HISTORY` table function (both need ACCOUNTADMIN or MONITOR
-USAGE, which an agent-held key should not have). So this script reconstructs the
-warehouse's running time from the service user's own query history
-(`INFORMATION_SCHEMA.QUERY_HISTORY_BY_USER`: every query of `ELT_RL_SVC`, including
-the ones Airbyte's Snowflake destination ran with the same user):
+**The authoritative number is `ACCOUNT_USAGE` metering, run by an administrator**;
+the query is printed (ACCOUNT_USAGE lags by up to ~3 hours). `ELT_RL_ROLE` cannot
+read it (needs ACCOUNTADMIN or MONITOR USAGE, which an agent-held key should not
+have).
+
+From the service user's own query history (`INFORMATION_SCHEMA.QUERY_HISTORY_BY_USER`,
+which includes the queries Airbyte's Snowflake destination ran with the same user)
+the script reports query counts and cloud-services credits. It estimates compute
+credits only for a **classic** warehouse, which bills for the time it is up:
 
 * queries that used `ELT_RL_WH` are merged into running sessions: a query that
   starts within `AUTO_SUSPEND` (60 s) of the previous one's end keeps the warehouse
   up; a session is billed from its first start to its last end + 60 s, at least
   60 s (Snowflake's minimum per resume);
-* X-SMALL = 1 credit per hour; plus the cloud-services credits the history reports
-  (billed only above 10 % of the day's compute).
+* X-SMALL = 1 credit per hour.
 
-That is an upper-bound estimate. The billed number, for the ACCOUNTADMIN, is
-printed as a query at the end (ACCOUNT_USAGE lags by up to ~3 hours).
+An **adaptive** warehouse (Snowflake Adaptive Compute, size `ADAPTIVE`) bills per
+query and costs nothing while idle, so warehouse uptime says nothing about its
+credits: no compute estimate is printed for it.
 """
 
 from __future__ import annotations
@@ -69,9 +72,7 @@ def main() -> int:
             sessions[-1][1] = max(sessions[-1][1], end)
         else:
             sessions.append([start, end, size])
-    billed_s = sum(max(60.0, (e - b).total_seconds() + AUTO_SUSPEND_S) for b, e, _ in sessions)
-    sizes = sorted({sz for *_, sz in sessions})
-    rate = max((CREDITS_PER_HOUR.get(sz, 1) for sz in sizes), default=1)
+    sizes = sorted({r[3] for r in on_wh})
     cloud = float(sum(r[4] or 0 for r in rows))
     report = {
         "window_hours": a.hours,
@@ -79,20 +80,27 @@ def main() -> int:
         "queries_on_warehouse": len(on_wh),
         "failed_queries": sum(1 for r in rows if r[5] != "SUCCESS"),
         "warehouse_sizes_seen": sizes,
-        "running_sessions": len(sessions),
-        "estimated_running_seconds": round(billed_s, 1),
-        "estimated_compute_credits": round(billed_s / 3600 * rate, 4),
         "cloud_services_credits_reported": round(cloud, 6),
         "first_query": str(rows[0][0]) if rows else None,
         # a running query (this one) reports an epoch end time
         "last_query": str(max((r[1] for r in rows if r[1].year > 2000), default=None)),
-        "note": (
-            "upper-bound estimate from query history at 1 credit/hour (X-SMALL rate; "
-            "an ADAPTIVE warehouse is billed by Snowflake differently); billed numbers: "
-            "see admin_query"
-        ),
         "admin_query": ADMIN_QUERY,
     }
+    if "ADAPTIVE" in sizes:
+        report["note"] = (
+            "adaptive warehouse: billed per query, so no estimate from warehouse uptime; "
+            "billed credits: run admin_query as an administrator"
+        )
+    else:
+        billed_s = sum(max(60.0, (e - b).total_seconds() + AUTO_SUSPEND_S) for b, e, _ in sessions)
+        rate = max((CREDITS_PER_HOUR.get(sz, 1) for sz in sizes), default=1)
+        report["running_sessions"] = len(sessions)
+        report["estimated_running_seconds"] = round(billed_s, 1)
+        report["estimated_compute_credits"] = round(billed_s / 3600 * rate, 4)
+        report["note"] = (
+            "upper-bound estimate for a classic warehouse, from query history; "
+            "billed credits: run admin_query as an administrator"
+        )
     text = json.dumps(report, indent=2, default=str)
     if a.out:
         a.out.parent.mkdir(parents=True, exist_ok=True)

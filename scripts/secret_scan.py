@@ -1,5 +1,5 @@
-"""Scan git history, the working tree's docs and the evidence bundles for secrets
-and ground-truth rows. Prints only what kind of thing was found where (counts),
+"""Scan git history and the working tree (every file git tracks or would add) for
+secrets and ground-truth rows. Prints only what kind of thing was found where (counts),
 never a value.
 
     uv run python scripts/secret_scan.py
@@ -10,6 +10,7 @@ Looked for:
 * the Airbyte and local Postgres passwords (secrets/*.json), a Tinker key value
   (``.env``), and the Snowflake account identifier (not a credential, but personal:
   docs use ``<account>``);
+* token shapes (GitHub, AWS access key, Tinker, Anthropic / OpenAI);
 * ground-truth rows of the official tasks (data/official/*/_private/ground_truth):
   each row joined by ``,`` / tab / `` | `` and as a JSON list.
 
@@ -26,7 +27,6 @@ import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-SCAN_DIRS = ("docs", "README.md", "elt_rl", "scripts", "tests", "config", "setup", "Makefile")
 
 
 def needles() -> dict[str, list[str]]:
@@ -67,11 +67,20 @@ def needles() -> dict[str, list[str]]:
 PEM_BLOCK = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----\s*\n\s*[A-Za-z0-9+/=]{40}")
 
 
+TOKENS = re.compile(
+    r"\bgh[pousr]_[A-Za-z0-9]{36}|\bAKIA[0-9A-Z]{16}\b|\btml-[A-Za-z0-9]{32,}|"
+    r"\bsk-(?:ant-)?[A-Za-z0-9_-]{32,}"
+)
+
+
 def scan(text: str, kinds: dict[str, list[str]]) -> dict[str, int]:
     hits = {}
     n_pem = len(PEM_BLOCK.findall(text))
     if n_pem:
         hits["pem_private_key_block"] = n_pem
+    n_tokens = len(TOKENS.findall(text))
+    if n_tokens:
+        hits["token_shape"] = n_tokens
     for kind, values in kinds.items():
         n = sum(text.count(v) for v in values if v)
         if n:
@@ -90,10 +99,10 @@ def main() -> int:
     ).stdout
     report["git_history"] = scan(history + msgs, kinds)
     tracked = subprocess.run(
-        ["git", "ls-files", *SCAN_DIRS], cwd=REPO, capture_output=True, text=True
+        ["git", "ls-files"], cwd=REPO, capture_output=True, text=True
     ).stdout.split()
     untracked = subprocess.run(
-        ["git", "ls-files", "--others", "--exclude-standard", *SCAN_DIRS],
+        ["git", "ls-files", "--others", "--exclude-standard"],
         cwd=REPO, capture_output=True, text=True,
     ).stdout.split()  # fmt: skip
     tree: dict[str, dict[str, int]] = {}

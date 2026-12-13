@@ -72,7 +72,11 @@ def test_every_trajectory_graded_under_our_termination_policy(run):
     assert len(trajs) == 16
     for t in trajs:
         assert "grade" in t["breakdown"] and "reward" in t["breakdown"]
-        assert "replay/reward" in t["breakdown"] and "hidden/reward" in t["breakdown"]
+        b = t["breakdown"]
+        if b.get("replay/skipped_live_zero"):  # live grade 0: replays cannot add credit
+            assert b["grade"] == 0.0 and "replay/reward" not in b
+        else:
+            assert "replay/reward" in b and "hidden/reward" in b
 
 
 def test_reward_variance_in_every_group(run):

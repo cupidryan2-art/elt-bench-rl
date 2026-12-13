@@ -19,6 +19,7 @@ from elt_rl.el_backends.airbyte import (
     name_prefix,
     resource_ids_in_tfstate,
 )
+from elt_rl.el_backends.airbyte_api import AirbyteError
 from elt_rl.el_backends.base import ELConfigError
 from elt_rl.env import submitted_artifacts
 from elt_rl.tasks.loader import SourceTable, TaskBundle
@@ -150,6 +151,55 @@ def test_sync_runs_one_job_per_owned_connection(backend):
     # Waits for a job the agent may have started, then exactly one new job.
     assert calls == [("wait_idle", "c1"), ("start_sync", "c1"), ("wait_job", 1)]
     assert "cars" in report.summary() and "63 rows" in report.summary()
+
+
+class JobsClient(FakeClient):
+    """Several owned connections; optionally a job wait that fails."""
+
+    def __init__(self, fail_job: int | None = None):
+        super().__init__()
+        self.fail_job = fail_job
+        for cid in ("a", "b", "c"):
+            self.res["connections"][cid] = {"connectionId": cid, "name": PREFIX + cid}
+
+    def wait_job(self, job_id, timeout):
+        if job_id == self.fail_job:
+            self.calls.append(("wait_job", job_id))
+            raise AirbyteError("job did not finish")
+        return super().wait_job(job_id, timeout)
+
+
+@pytest.mark.parametrize(
+    "concurrency,expected",
+    [
+        (1, "start a, wait 1, start b, wait 2, start c, wait 3"),
+        (2, "start a, start b, wait 1, wait 2, start c, wait 3"),
+    ],
+)
+def test_job_concurrency(concurrency, expected):
+    client = JobsClient()
+    backend = AirbyteBackend(CountingAdapter(), client=client, job_concurrency=concurrency)
+    results = backend.sync_connections(NS, ["a", "b", "c"])
+    calls = [f"{c[0].split('_')[0]} {c[1]}" for c in client.calls if c[0] != "wait_idle"]
+    assert ", ".join(calls) == expected
+    assert [r.connection_id for r in results] == ["a", "b", "c"]
+    assert all(r.status == "succeeded" for r in results)
+
+
+def test_a_connection_listed_twice_is_never_started_twice_at_once():
+    client = JobsClient()
+    AirbyteBackend(CountingAdapter(), client=client).sync_connections(NS, ["a", "a"])
+    calls = [c[0] for c in client.calls if c[0] != "wait_idle"]
+    assert calls == ["start_sync", "wait_job", "start_sync", "wait_job"]
+
+
+def test_failed_sync_cancels_the_jobs_it_started():
+    client = JobsClient(fail_job=1)
+    backend = AirbyteBackend(CountingAdapter(), client=client)
+    with pytest.raises(AirbyteError):
+        backend.sync_connections(NS, ["a", "b", "c"])
+    assert ("DELETE", "/jobs/1") in client.calls and ("DELETE", "/jobs/2") in client.calls
+    assert ("start_sync", "c") not in client.calls
 
 
 def test_sync_refuses_foreign_or_missing_connections(backend):

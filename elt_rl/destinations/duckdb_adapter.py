@@ -216,6 +216,18 @@ class DuckDBAdapter(DestinationAdapter):
             tmp.unlink(missing_ok=True)
             Path(f"{tmp}.wal").unlink(missing_ok=True)
 
+    def replace_raw(self, namespace: Namespace, source: Path) -> None:
+        """Make the raw database a private copy of ``source`` (EL cache hit), with
+        the same atomic replace and permissions as :meth:`load_session`."""
+        raw = Path(namespace.details["raw_database"])
+        tmp = raw.with_name(f".{RAW_FILENAME}.{uuid.uuid4().hex[:8]}.tmp")
+        try:
+            shutil.copyfile(source, tmp)
+            tmp.chmod(0o444)
+            os.replace(tmp, raw)
+        finally:
+            tmp.unlink(missing_ok=True)
+
     # --- inspection ----------------------------------------------------------
     def _is_raw(self, namespace: Namespace, schema: str) -> bool:
         return schema.lower() == namespace.raw_schema.lower()

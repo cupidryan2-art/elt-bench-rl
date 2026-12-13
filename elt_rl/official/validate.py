@@ -39,8 +39,12 @@ import yaml
 
 from elt_rl import grader
 from elt_rl.destinations.postgres_adapter import PostgresAdapter
-from elt_rl.el_backends.airbyte import AirbyteBackend, name_prefix
-from elt_rl.el_backends.airbyte_api import POSTGRES_DESTINATION_DEFINITION, AirbyteCredentials
+from elt_rl.el_backends.airbyte import JOB_CONCURRENCY, AirbyteBackend, name_prefix
+from elt_rl.el_backends.airbyte_api import (
+    JOB_POLL_S,
+    POSTGRES_DESTINATION_DEFINITION,
+    AirbyteCredentials,
+)
 from elt_rl.official import gold
 from elt_rl.official.services import NETWORK, pg_credentials
 from elt_rl.official.tasks import (
@@ -104,7 +108,10 @@ async def main(args: argparse.Namespace) -> dict:
     }
     task = load_official_task_with_data(args.task)
     adapter = _adapter(dest_kind, args.task)
-    backend = AirbyteBackend(adapter, job_timeout_s=args.job_timeout)
+    concurrency = getattr(args, "job_concurrency", JOB_CONCURRENCY)
+    backend = AirbyteBackend(adapter, job_timeout_s=args.job_timeout, job_concurrency=concurrency)
+    backend.client.poll_s = getattr(args, "poll", JOB_POLL_S)
+    report.update(job_concurrency=concurrency, poll_s=backend.client.poll_s)
     defs = airbyte_definitions()
     rid = f"{args.task}_{uuid.uuid4().hex[:10]}"
     t0 = time.monotonic()
@@ -263,6 +270,8 @@ def cli(argv: list[str] | None = None) -> None:
     p.add_argument("--job-timeout", type=float, default=900)
     p.add_argument("--tf-timeout", type=int, default=900)
     p.add_argument("--duplicate-sync", action="store_true")
+    p.add_argument("--job-concurrency", type=int, default=JOB_CONCURRENCY)
+    p.add_argument("--poll", type=float, default=JOB_POLL_S, help="seconds between job polls")
     a = p.parse_args(argv)
     if a.out is None:
         phase = "phase4b" if a.destination == "snowflake" else "phase4a"
