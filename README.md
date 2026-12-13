@@ -25,6 +25,8 @@ rollouts one at a time.
 
 Needs Docker (OrbStack works), [uv](https://docs.astral.sh/uv/), `git` and `make`, and
 network access for the first build. No accounts or keys.
+While the repository is private, the clone needs your GitHub access (for example
+`gh repo clone cupidryan2-art/elt-bench-rl` in place of the first command).
 
 ```bash
 git clone https://github.com/cupidryan2-art/elt-bench-rl.git
