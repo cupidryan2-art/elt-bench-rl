@@ -17,6 +17,16 @@ handling, a `warmup` toy task). The RL step is verified offline against a fake T
 service (`make rl-offline`), and graders can run it live with one command (`make rl-step`).
 See [docs/rl_run.md](docs/rl_run.md).
 
+Phase 4 targets criterion (2): a credentialed rollout on the official ELT-Bench task
+`trains`, with Snowflake as the warehouse and Airbyte 1.5.1 as the EL backend. Part A
+(this state) built and validated everything that needs no Snowflake credentials:
+`AirbyteBackend` (Terraform in the agent's workdir + syncs through the Airbyte API),
+`SnowflakeAdapter` (key-pair service user; tested with mocks), an egress allowlist for
+credentialed sandboxes (internal Docker network + allowlisting proxy), the `trains`
+sources, and a hand-written gold solution that scores 1.0 through Airbyte into a local
+Postgres stand-in. Part B (the live Snowflake run) waits for credentials; see
+[Official task `trains`](#official-task-trains-airbyte--snowflake-phase-4).
+
 Background and repo findings: [docs/phase0_recon.md](docs/phase0_recon.md). Decisions:
 [docs/design_notes.md](docs/design_notes.md). Loopholes and defenses:
 [docs/reward_hacking.md](docs/reward_hacking.md).
@@ -59,12 +69,15 @@ Background and repo findings: [docs/phase0_recon.md](docs/phase0_recon.md). Deci
 ```
 
 Package layout (`elt_rl/`): `tasks/` (bundle loader), `toy_tasks/` (4 synthetic tasks),
-`destinations/` (adapter interface, DuckDB, Snowflake stub, SQL guard), `el_backends/`
-(interface, local loader, Airbyte stub), `sandbox/` (Dockerfile + `LocalDockerSandbox`),
+`destinations/` (adapter interface, DuckDB, Snowflake, local Postgres test destination,
+SQL guard, normalized fingerprint), `el_backends/` (interface, local loader, Airbyte +
+API client), `sandbox/` (Dockerfiles + `LocalDockerSandbox` + egress gateway/proxy),
 `tools.py`, `grader.py`, `hidden_data.py`, `health.py`, `prompts.py`, `env.py`,
 `scripted.py`; Phase 3: `train.py` (CLI for R0–R2, `step`, `offline`), `budget.py` +
 `configs/tinker_prices.yaml` (cost guard), `tinker_setup.py` (key from `.env`, 402 stop,
-preflight), `transcripts.py`, `fake_tinker.py` (fake service for the offline run).
+preflight), `transcripts.py`, `fake_tinker.py` (fake service for the offline run);
+Phase 4: `official/` (single-task fetch, source services, Airbyte connector setup,
+validation, Snowflake keygen) and `official_gold/trains/` (gold Terraform + dbt).
 
 Reward: `0.3 * EL + 0.6 * T_model + 0.1 * T_col` (configurable), where EL = fraction of
 source tables whose raw table has the right content (row count + content fingerprint),
@@ -170,16 +183,58 @@ Implement `elt_rl.destinations.base.DestinationAdapter` and register it in
 | `sandbox_mounts(ns)` | host paths the sandbox needs, read-only only (DuckDB: its raw folder; cloud warehouses: none) |
 | `sandbox_state_dir` / `sandbox_state_names` / `initial_sandbox_state` / `store_sandbox_state` | warehouse files that live in a sandbox tmpfs and are snapshotted to the host (DuckDB models db; cloud warehouses: none) |
 | `table_fingerprint(ns, schema, table)` | order-insensitive content fingerprint for the EL check (`NotImplementedError` = counts only) |
+| `sandbox_files(ns)` / `egress_hosts()` | files written into `/workspace` at start (never artifacts; Snowflake: the key file) / `host:port` the credentialed sandbox may reach |
+| `airbyte_destination(ns)` | Airbyte destination definition id + configuration loading into the namespace (Airbyte backend) |
 | `connect_for_load(ns)` / `load_session(ns)` | writable host connection / EL session (DuckDB: copy-on-write of the raw db) |
 
-Also set `name` and `sql_dialect` (a sqlglot dialect). `SnowflakeAdapter` is the stub with
-the Phase 4 plan in its docstrings; the EL side has the same pattern
-(`ExtractLoadBackend`, `AirbyteBackend` stub).
+Also set `name` and `sql_dialect` (a sqlglot dialect). `PostgresAdapter` is the shortest
+complete example of a server warehouse, `SnowflakeAdapter` of a cloud one. The EL side has
+the same pattern (`ExtractLoadBackend`: `LocalLoaderBackend`, `AirbyteBackend`).
+
+## Official task `trains` (Airbyte + Snowflake, Phase 4)
+
+Part A needs Docker with about 5 GiB of free RAM for Airbyte, about 25 GiB of free disk,
+[abctl](https://docs.airbyte.com/platform/using-airbyte/getting-started/oss-quickstart)
+0.30.x and no credentials. Airbyte is pinned to the version ELT-Bench expects:
+
+```bash
+abctl local install --chart-version 1.5.1 --no-browser
+```
+
+Then build the images, fetch only `trains` (≈ 95 KB through HTTP range reads of
+ELT-Bench's Google Drive zip, plus its ground truth from Hugging Face into the host-only
+`data/official/trains/_private/`), start its two sources and a local Postgres test
+destination, and publish the trimmed custom connector:
+
+```bash
+make official-setup
+```
+
+```bash
+uv run python scripts/validate_official_trains.py --duplicate-sync
+```
+
+The validation runs the gold solution the way an agent would: `terraform apply` inside a
+credentialed sandbox (egress through the allowlisting proxy only), syncs through the
+Airbyte API, `dbt run`, our grader, an optional second sync (EL must fail), then deletes
+every Airbyte resource with the rollout's prefix and the namespace. Last result:
+EL 2/2 tables (count + fingerprint), `trains` model 7/7 columns, reward 1.0, no leftovers,
+117 s ([elt_rl/official_gold/trains/README.md](elt_rl/official_gold/trains/README.md)).
+
+Tests: `make airbyte-test` (Airbyte + sources, 5 tests), `pytest -m integration
+tests/integration/test_egress.py` (egress allowlist), `make snowflake-test` (skipped
+without credentials). Stop the services with `make official-down` and
+`docker stop airbyte-abctl-control-plane` (or `abctl local uninstall`).
+
+Snowflake (part B): `make snowflake-keygen` writes an RSA key pair to `secrets/`
+(gitignored, never printed), `setup/snowflake_setup.sql` (role, X-SMALL warehouse with
+`AUTO_SUSPEND = 60`, a resource monitor, a `TYPE = SERVICE` user with the public key,
+`CREATE DATABASE` grant) and `config/snowflake.yaml`, where only `account` is filled in.
 
 ## Status of the grading criteria
 
 | criterion | status |
 |---|---|
 | 1. credential-free local integration test | **done**: `make integration` (DuckDB + local loader + Docker sandbox, scripted policies); Phase 2 added replay + hidden-data grading and 8 adversarial policies with reward bounds ([docs/reward_hacking.md](docs/reward_hacking.md)) |
-| 2. credentialed rollout on an official ELT-Bench task | not started (Phase 4: `SnowflakeAdapter`, `AirbyteBackend`, task `trains`); the loader already reads the official `trains` bundle |
+| 2. credentialed rollout on an official ELT-Bench task | **part A done, part B pending.** Done without credentials: Airbyte 1.5.1, `AirbyteBackend`, egress allowlist, `trains` sources, `SnowflakeAdapter` (mock-tested), gold solution validated through Airbyte → local Postgres + dbt (reward 1.0, 7/7 columns). Pending: Snowflake account, live `SnowflakeAdapter` tests, Airbyte replay in the env, scripted gold rollout and one model rollout on Snowflake |
 | 3. one Tinker RL step with execution-derived rewards | **implemented; verified offline, not run live**. `make rl-step` (graders, own key) runs the cookbook's `rl.train.main` with our dataset: rewards from `compute_group_rewards` (live + replay + hidden grading), our termination policy (asserted), health metrics in the training log, transcripts, one `optim_step`, a checkpoint. `make rl-offline` runs that same path against a fake Tinker service and checks every step of it ([example output](docs/examples/offline_rl_step/README.md)). We did not run it live: the free tier needs a positive prepaid balance (minimum top-up $10), which we chose not to pay; our only live call got HTTP 402 and cost $0. Details: [docs/rl_run.md](docs/rl_run.md) |

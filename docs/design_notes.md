@@ -299,3 +299,136 @@ P3-8. **No live run from this repo; a fake Tinker for the offline proof** (2026-
   (`test_scripted_policies.py`, parametrized over all toy tasks).
 * The reported loss is the importance-sampling surrogate recomputed from the
   forward-backward log-probs; the cookbook logs only optimizer metrics.
+
+## Phase 4A decisions (Airbyte backend, Snowflake adapter, official task `trains`)
+
+Part A builds everything that needs no Snowflake credentials. Part B (live Snowflake)
+waits for the account.
+
+A1. **Airbyte 1.5.1, installed on the first attempt.** ELT-Bench's README pins the
+   Airbyte runtime to 1.5.1 (its custom-API manifest uses CDK 4.3.0, which matches that
+   version). The earlier install was abctl's default chart 2.6.0. It was removed with
+   `abctl local uninstall --persisted`, then `~/.airbyte/abctl/data` (87 MB) and the
+   2.6.0 images (≈ 17 GB) were deleted. The 1.5.1 install was a single attempt:
+   `abctl local install --chart-version 1.5.1 --no-browser` took 9 min 19 s and exited 0.
+   Versions in use:
+   * abctl 0.30.4, Helm chart `airbyte` 1.5.1, images `airbyte/*:1.5.1`;
+   * `airbyte/db:1.7.0-17`, `temporalio/auto-setup:1.26`, ingress-nginx 4.15.1;
+   * connectors `source-file` 0.5.23, `destination-snowflake` 3.15.4,
+     `destination-postgres` 2.4.3;
+   * Terraform 1.17.3, provider `airbytehq/airbyte` 0.6.5 (what ELT-Bench's `main.tf`
+     pins).
+
+   UI, `/api/v1/health` and `/api/public/v1/health` all return 200. The control plane
+   uses about 3.4–4.2 GiB of the 7.8 GiB OrbStack VM. The Airbyte login email is the
+   generic `elt-rl@example.com`, and the credentials are kept in `secrets/airbyte.json`.
+   2.6.0 was never needed, so the fallback test against it was not run.
+A2. **Only `trains`, only its bytes.** ELT-Bench's `data_api.zip` (122 MB on Google
+   Drive) is read with HTTP range requests: first the central directory (ZIP64-aware),
+   then only the two needed members. That is 94,766 bytes in total, not the 122 MB
+   zip. The flat file stays where the task's `config.yaml` points (a public Drive URL
+   that Airbyte fetches itself). Row counts match `evaluation/table.json` (cars 63,
+   train 20), and the column stats match `stage1_reference/snowflake.json`. Ground truth
+   (`gt_snowflake/trains.csv`, 20 rows) is downloaded from the Hugging Face dataset on
+   the host into `data/official/trains/_private/`, which is never mounted or copied into
+   a sandbox. The custom-API source is ELT-Bench's Flask `app.py` in its own small image
+   (`elt-api`), with only trains' CSVs mounted read-only. The trimmed connector manifest
+   (the `cars` stream only) is published through the Connector Builder as "Elt Snowflake
+   (trains)". The full `setup/` scripts were never run.
+A3. **`AirbyteBackend` = the official way.** The agent writes Terraform in
+   `/workspace/elt/` (`main.tf`, as in ELT-Bench), runs `terraform init/apply` itself
+   (offline: provider mirror and plugin cache are baked into `elt-rl-sandbox-official`),
+   and calls `run_sync`. `run_sync` reads the connection ids from
+   `elt/terraform.tfstate` (`sync_input_path`), checks each is owned by the rollout and
+   triggers the syncs through the public API. Every resource name must start with
+   `rl_<rollout_id>_`. At episode end, everything with that prefix or listed in the
+   tfstate is deleted, after running jobs are cancelled. Append mode is left as it is,
+   so a duplicate sync doubles the rows and the EL check fails, as before. The EL check
+   uses a warehouse-independent fingerprint:
+   * `_airbyte_*` / `_ab_*` columns dropped, names lower-cased;
+   * numbers canonicalized via `float`, NULLs marked;
+   * per-row SHA-256 summed mod 2^64.
+
+   The same function runs on the source CSVs (expected) and on the warehouse
+   (`fingerprint.py`), so `numeric(38,9)` in Postgres and `FLOAT` in Snowflake hash the
+   same. Validated credential-free with Airbyte → a local Postgres container
+   (`PostgresAdapter`, test-only, unreachable from an RL sandbox): cars 63 / train 20 rows,
+   fingerprints equal, cleanup leaves nothing.
+A4. **`SnowflakeAdapter`: one database per rollout, key-pair service user.** Namespace =
+   database `ELTRL_<ROLLOUT_ID>` with one schema named after the task (`TRAINS`) that
+   holds raw and model tables. That is the official `<db>.<task>` layout, so the official
+   evaluator could be pointed at it unchanged. One `DROP DATABASE` also removes Airbyte's
+   `AIRBYTE_INTERNAL` schema. Authentication is a `TYPE = SERVICE` user with
+   `RSA_PUBLIC_KEY`: Snowflake is moving human password logins to MFA, while service
+   users cannot use passwords and are not prompted for MFA. One key is shared by:
+   * the host (create / drop / grade);
+   * dbt-snowflake (`private_key_path` = `/workspace/.snowflake/rsa_key.p8`, written by
+     `sandbox_files`, excluded from artifacts);
+   * the Airbyte destination (`credentials.private_key`, auth type "Key Pair
+     Authentication"; ELT-Bench's own Terraform docs show `key_pair_authentication`).
+
+   `sql_query` gets the sqlglot guard (catalog and schema must be the rollout's), a
+   session pinned to the namespace, `STATEMENT_TIMEOUT_IN_SECONDS`, and the connector's
+   own one-statement default. Snowflake has no read-only transaction, so the guard is the
+   main layer. Mock-tested only; the live tests (`-m snowflake`) skip without
+   `config/snowflake.yaml`.
+A5. **Egress allowlist = internal network + proxy sidecar.** Per credentialed sandbox, the
+   setup is:
+   * `docker network create --internal elt-int-<id>`;
+   * a proxy container (stdlib Python, the sandbox image, read-only, `cap-drop ALL`,
+     uid 65534, 96 MiB) attached to that network and to the upstream networks;
+   * the sandbox gets `--dns 127.0.0.1` and `HTTP(S)_PROXY` in both cases.
+
+   The proxy rules:
+   * HTTPS: `CONNECT` only to allowlisted `host:port`, and the ClientHello SNI must
+     equal the CONNECT host;
+   * plain HTTP: only the Airbyte API, through `AirbyteGuard` (reward_hacking rows 15–16);
+   * the denylist (`huggingface.co`, `hf.co`, `cdn-lfs*`) wins over the allowlist.
+
+   Why a proxy and not iptables: no sudo, works the same in OrbStack and Linux, and the
+   Airbyte rules need HTTP-level checks anyway. The gateway adds about 2.7 s to sandbox
+   start. Snowflake reachability through it is a part-B test.
+A6. **Gold for `trains` from `data_model.yaml` only.** Terraform templates (custom source
+   `cars`, file source `train`, a destination, two connections, append mode) and one dbt
+   model. Interpretation choices are in `elt_rl/official_gold/trains/README.md`:
+   * "position 3" means `position = 3`;
+   * "rectangular head car" means position 1 with shape `rectangle`;
+   * "open roof" means `roof = 'none'`;
+   * flags are 0/1 integers.
+
+   Through Airbyte → Postgres + dbt-postgres, our grader gives **reward 1.0, model
+   `trains` correct, 7/7 columns**, and official-style `task_success` 1.0. A second sync
+   makes the raw counts 126/40 and EL fails, as intended. No mismatches to investigate.
+   ELT-Bench-Verified's fixes (PR #18) do not touch `trains`. Disclosure: while checking
+   the download, `head -3` printed the ground truth's header and first two rows to a
+   terminal. The SQL was written from the `data_model.yaml` descriptions, and those
+   values were not used.
+A7. **Setup handoff.** `make snowflake-keygen`:
+   * an RSA-2048 PKCS#8 key into `secrets/` (mode 600; only the public key's SHA-256
+     fingerprint is printed);
+   * `setup/snowflake_setup.sql` from a committed template (idempotent): role
+     `ELT_RL_ROLE`; `ELT_RL_WH` X-SMALL with `AUTO_SUSPEND = 60`, `AUTO_RESUME`,
+     initially suspended; resource monitor `ELT_RL_MONITOR` with 5 credits/month,
+     suspend at 100 %, suspend immediately at 110 %; service user `ELT_RL_SVC`; grants
+     `CREATE DATABASE ON ACCOUNT` and `USAGE` on the warehouse only;
+   * `config/snowflake.yaml`, where only `account` (ORGNAME-ACCOUNTNAME) is filled in.
+
+### Known gaps left for part B
+
+* The env's replay for `el_backend="airbyte"` still uses the local-loader path. It
+  needs `terraform apply` in the replay sandbox with the replay's own prefix and
+  namespace substituted, plus the credentialed `NetworkPolicy` (adapter hosts + Airbyte
+  policy) wired in `ELTEnvConfig`.
+* Shared service role across rollouts (reward_hacking row 17).
+* Snowflake through the proxy: OCSP/CRL checks (the connector fails open by default),
+  and large result sets fetched from cloud storage (`extra_egress_hosts`).
+
+### Test changes required by Phase 4A
+
+* `test_hardening_units.py::test_network_policy_hook`: the allowlist mode is
+  implemented now, so `docker_args()` for it raises "needs an EgressGateway" instead of
+  `NotImplementedError`.
+* `test_local_loader.py::test_airbyte_stub` became
+  `test_airbyte_backend_needs_no_service_to_construct`: the stub is gone.
+* `run_sync` keeps its error text "cannot read EL config"; it now reads
+  `backend.sync_input` (the tfstate for Airbyte).
