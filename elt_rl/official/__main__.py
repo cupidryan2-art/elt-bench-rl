@@ -7,6 +7,8 @@
   (``elt_rl.official.airbyte_setup``).
 * ``snowflake-keygen``: key pair in secrets/, setup/snowflake_setup.sql and
   config/snowflake.yaml (``elt_rl.official.snowflake_keygen``).
+* ``snowflake-egress [--write|--check]``: find / check the extra hosts a credentialed
+  sandbox needs for Snowflake (``elt_rl.official.snowflake_egress``).
 """
 
 from __future__ import annotations
@@ -42,7 +44,12 @@ def main(argv: list[str] | None = None) -> int:
         from elt_rl.official import snowflake_keygen
 
         return snowflake_keygen.main(argv[1:])
+    if argv[:1] == ["snowflake-egress"]:
+        from elt_rl.official import snowflake_egress
+
+        return snowflake_egress.main(argv[1:])
     sub.add_parser("snowflake-keygen", help="key pair, setup SQL, config template")
+    sub.add_parser("snowflake-egress", help="discover / check Snowflake egress hosts")
     args = p.parse_args(argv)
     if args.cmd == "fetch":
         bundle = load_official_task(args.elt_bench, args.task)

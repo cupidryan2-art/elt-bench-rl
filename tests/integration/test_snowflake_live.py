@@ -48,3 +48,24 @@ def test_namespace_roundtrip(adapter):
     finally:
         adapter.drop_namespace(ns)
     assert rid not in adapter.list_namespaces()
+
+
+def test_sandbox_reaches_snowflake_only_through_the_proxy(adapter):
+    """Phase 4B (B1): from a credentialed sandbox, through the egress proxy and the
+    configured allowlist only, the service user logs in with certificate revocation
+    checks (ENABLED = fail closed) and downloads a result large enough to come in
+    chunks from the result stage; huggingface.co, hf.co and other sites stay
+    refused, and cloud-metadata endpoints are never allowed."""
+    import asyncio
+
+    from elt_rl.official import snowflake_egress as se
+
+    res = asyncio.run(se.probe_once(adapter, adapter.egress_hosts()))
+    probe = res["probe"]
+    assert "error" not in probe, probe.get("error")
+    assert probe["login"] == [adapter.settings.user, adapter.settings.role]
+    assert probe["large_result_rows"] == se.PROBE_ROWS
+    assert not [h for h in res["denied"] if se.addable(h)], res["denied"]
+    assert not any(h.split(":")[0] in se.NEVER_ALLOW for h in res["allowed"])
+    neg = asyncio.run(se.probe_once(adapter, adapter.egress_hosts(), negative=True))
+    assert neg["probe"]["blocked"] and all(neg["probe"]["blocked"].values())

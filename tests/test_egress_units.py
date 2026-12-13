@@ -192,3 +192,42 @@ def test_guard_send_replaces_authorization(monkeypatch):
         "GET", "/api/public/v1/workspaces", {"Authorization": "Basic agent-guess"}, None
     )
     assert captured["Authorization"] == "Basic real"
+
+
+def test_plain_http_forward_pins_host_header(monkeypatch):
+    """Plain HTTP to an allowlisted host (CRL distribution points) is forwarded with
+    that host as ``Host``: a sandbox cannot ask the host's CDN for another site
+    (domain fronting)."""
+    captured = {}
+
+    class Conn:
+        def __init__(self, host, port, timeout=None):
+            captured["connect"] = (host, port)
+
+        def request(self, method, path, body=None, headers=None):
+            captured.update(headers)
+
+        def getresponse(self):
+            class R:
+                status = 200
+
+                def read(self):
+                    return b"crl"
+
+                def getheaders(self):
+                    return []
+
+            return R()
+
+        def close(self):
+            pass
+
+    import elt_rl.sandbox.egress_proxy as ep
+
+    monkeypatch.setattr(ep.http.client, "HTTPConnection", Conn)
+    ep.Handler._forward("GET", "crl3.digicert.com", 80, "/x.crl", {"Host": "evil.example"}, None)
+    assert captured["Host"] == "crl3.digicert.com"
+    assert captured["connect"] == ("crl3.digicert.com", 80)
+    ep.Handler._forward("GET", "h.example", 8080, "/", {"host": "evil.example"}, None)
+    assert captured["Host"] == "h.example:8080" and "host" not in captured
+    assert ep.PLAIN_HTTP_METHODS == ("GET", "HEAD")

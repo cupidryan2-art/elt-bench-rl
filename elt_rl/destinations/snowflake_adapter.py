@@ -53,6 +53,7 @@ _ACCOUNT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_\-.]*$")
 _IDENT_RE = re.compile(r"^[A-Z][A-Z0-9_$]*$")
 _ROLLOUT_SUFFIX = re.compile(r"_[0-9a-f]{10}(?:_[a-z0-9_]*)?$")
 PLACEHOLDER_ACCOUNT = "FILL_ME-IN"
+REVOCATION_MODES = ("ENABLED", "ADVISORY", "DISABLED")
 
 
 class SnowflakeConfigError(RuntimeError):
@@ -67,8 +68,14 @@ class SnowflakeSettings:
     warehouse: str = "ELT_RL_WH"
     private_key_path: Path = REPO_ROOT / "secrets" / "snowflake_rsa_key.p8"
     database_prefix: str = "ELTRL_"
-    # Extra host:port the sandbox may reach (e.g. result-chunk storage); normally empty.
+    # Extra host:port the credentialed sandbox may reach besides the account host:
+    # the CRL distribution points of the certificate chains (port 80) and the stage
+    # host large query results are downloaded from (port 443). Account / region
+    # specific: `python -m elt_rl.official snowflake-egress` discovers them.
     extra_egress_hosts: tuple[str, ...] = field(default_factory=tuple)
+    # Certificate revocation checks (connector 5.x: CRLs; dbt `revocation_check_mode`):
+    # ENABLED fails closed, ADVISORY fails open, DISABLED skips them.
+    revocation_check_mode: str = "ENABLED"
     login_timeout_s: int = 30
 
     def __post_init__(self) -> None:
@@ -87,6 +94,15 @@ class SnowflakeSettings:
                 raise SnowflakeConfigError(f"{name} {value!r}: want an upper-case identifier")
         if not _IDENT_RE.match(self.database_prefix.rstrip("_") or "X"):
             raise SnowflakeConfigError(f"bad database_prefix {self.database_prefix!r}")
+        if self.revocation_check_mode not in REVOCATION_MODES:
+            raise SnowflakeConfigError(
+                f"revocation_check_mode {self.revocation_check_mode!r}: want one of "
+                f"{', '.join(REVOCATION_MODES)}"
+            )
+        for entry in self.extra_egress_hosts:
+            host, _, port = str(entry).rpartition(":")
+            if not host or not port.isdigit():
+                raise SnowflakeConfigError(f"extra_egress_hosts entry {entry!r}: want host:port")
 
     @property
     def host(self) -> str:
@@ -111,6 +127,7 @@ class SnowflakeSettings:
             "private_key_path",
             "database_prefix",
             "extra_egress_hosts",
+            "revocation_check_mode",
             "login_timeout_s",
         }
         unknown = set(raw) - known
@@ -123,7 +140,9 @@ class SnowflakeSettings:
             p = Path(kwargs["private_key_path"]).expanduser()
             kwargs["private_key_path"] = p if p.is_absolute() else REPO_ROOT / p
         if "extra_egress_hosts" in kwargs:
-            kwargs["extra_egress_hosts"] = tuple(kwargs["extra_egress_hosts"])
+            kwargs["extra_egress_hosts"] = tuple(str(h) for h in kwargs["extra_egress_hosts"])
+        if "revocation_check_mode" in kwargs:
+            kwargs["revocation_check_mode"] = str(kwargs["revocation_check_mode"]).upper()
         return cls(**kwargs)
 
     def private_key_pem(self) -> bytes:
@@ -189,6 +208,10 @@ class SnowflakeAdapter(DestinationAdapter):
             "login_timeout": s.login_timeout_s,
             "client_session_keep_alive": False,
             "application": "elt_rl",
+            "crl_check_mode": s.revocation_check_mode,
+            # No cloud-metadata probes (169.254.169.254 etc.): key-pair auth needs none.
+            "platform_detection_timeout_seconds": 0.0,
+            "enable_server_session_keep_alive_auto_detection": False,
         }
         if database:
             kwargs["database"] = database
@@ -331,6 +354,7 @@ class SnowflakeAdapter(DestinationAdapter):
                         "private_key_path": SANDBOX_KEY_PATH,
                         "threads": 1,
                         "client_session_keep_alive": False,
+                        "revocation_check_mode": s.revocation_check_mode,
                     }
                 },
             }

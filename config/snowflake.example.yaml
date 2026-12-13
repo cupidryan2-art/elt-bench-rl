@@ -14,3 +14,20 @@ role: ELT_RL_ROLE
 warehouse: ELT_RL_WH
 private_key_path: secrets/snowflake_rsa_key.p8
 database_prefix: ELTRL_
+
+# Certificate revocation checks for every Snowflake connection (host, dbt in the
+# sandbox): ENABLED (fail closed, default), ADVISORY (fail open) or DISABLED.
+revocation_check_mode: ENABLED
+
+# Extra host:port a credentialed sandbox may reach besides the account host:
+# the CRL distribution points of the certificate chains (port 80) and the cloud
+# storage host large query results are downloaded from (port 443). They depend on
+# your account's cloud and region; fill them in with
+#   make snowflake-egress      (= python -m elt_rl.official snowflake-egress --write)
+# Example for an AWS account (ours, ap-southeast-5):
+#   - crl3.digicert.com:80
+#   - crl4.digicert.com:80
+#   - crl.r2m04.amazontrust.com:80
+#   - crl.rootca1.amazontrust.com:80
+#   - sfc-<deployment>-customer-stage.s3.<region>.amazonaws.com:443
+extra_egress_hosts: []

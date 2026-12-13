@@ -24,6 +24,9 @@ Rules (all configured by environment variables, set by the host):
                    allowed connector definition ids (empty = any).
 ``AIRBYTE_SOURCE_URLS`` allowed ``configuration.url`` values (file sources).
 
+Plain HTTP to an allowlisted host that is not Airbyte (CRL distribution points) is
+limited to GET / HEAD and forwarded with ``Host`` set to that host.
+
 HTTPS: ``CONNECT host:port`` is checked against the rules, then the TLS
 ClientHello's SNI must name the same host (fails closed without SNI). Every
 decision is logged as one JSON line on stdout (no request bodies, no headers).
@@ -43,6 +46,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
 MAX_BODY = 4 * 1024 * 1024
+# Plain HTTP to allowlisted hosts other than Airbyte (CRL distribution points): reads only.
+PLAIN_HTTP_METHODS = ("GET", "HEAD")
 IO_TIMEOUT = 60
 TUNNEL_IDLE = 300
 HTTP_TIMEOUT = 600
@@ -381,6 +386,8 @@ class Handler(BaseHTTPRequestHandler):
                 guard.check(self.command, path, body)
                 status, rheaders, data = guard.send(self.command, path, headers, body)
                 data = guard.filter_response(self.command, path, status, data)
+            elif self.command not in PLAIN_HTTP_METHODS:
+                return self._deny(host, port, f"plain HTTP {self.command} is not allowed", 405)
             else:
                 status, rheaders, data = self._forward(
                     self.command, host, port, path, headers, body
@@ -411,7 +418,9 @@ class Handler(BaseHTTPRequestHandler):
     ) -> tuple[int, list[tuple[str, str]], bytes]:
         conn = http.client.HTTPConnection(host, port, timeout=HTTP_TIMEOUT)
         try:
-            h = {k: v for k, v in headers.items() if k.lower() not in _HOP}
+            h = {k: v for k, v in headers.items() if k.lower() not in _HOP | {"host"}}
+            # The allowlisted host, not the client's: no domain fronting through a CDN.
+            h["Host"] = host if port == 80 else f"{host}:{port}"
             conn.request(method, path, body=body, headers=h)
             resp = conn.getresponse()
             return resp.status, resp.getheaders(), resp.read()
