@@ -74,6 +74,9 @@ def test_invalid_configs(adapter: DuckDBAdapter, text: str, msg: str):
     assert adapter.list_tables(ns, "raw") == []
 
 
-def test_airbyte_stub(adapter: DuckDBAdapter):
-    with pytest.raises(NotImplementedError):
-        AirbyteBackend(adapter)
+def test_airbyte_backend_needs_no_service_to_construct(adapter: DuckDBAdapter):
+    # Phase 4: implemented (tests/test_airbyte_backend.py); constructing it does not
+    # contact Airbyte, and its EL artifacts are the Terraform files in elt/.
+    b = AirbyteBackend(adapter)
+    assert b.sync_input == "elt/terraform.tfstate"
+    assert b.is_config_artifact("elt/main.tf") and not b.is_config_artifact("elt/terraform.tfstate")

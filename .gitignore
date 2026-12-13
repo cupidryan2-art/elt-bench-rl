@@ -28,3 +28,7 @@ spikes/**/target/
 spikes/**/logs/
 spikes/**/dbt_packages/
 spikes/**/.user.yml
+
+# Phase 4: keys and local credentials (never committed)
+secrets/
+config/snowflake.yaml

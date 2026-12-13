@@ -40,7 +40,7 @@ import random
 import time
 import uuid
 import weakref
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -208,7 +208,14 @@ def new_rollout_id(task_name: str) -> str:
     return f"{stem}_{uuid.uuid4().hex[:10]}"
 
 
-ARTIFACT_EXCLUDES = ["target", "logs", "dbt_packages", ".user.yml", "__pycache__"]
+ARTIFACT_EXCLUDES = [
+    "target",
+    "logs",
+    "dbt_packages",
+    ".user.yml",
+    "__pycache__",
+    ".terraform",  # provider symlinks into the image (credentialed sandbox)
+]
 _semaphores: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Semaphore]] = (
     weakref.WeakKeyDictionary()
 )
@@ -234,13 +241,17 @@ def find_dbt_project(names: Sequence[str]) -> str | None:
     return min(found, key=lambda d: (d.count("/"), d)) if found else None
 
 
-def submitted_artifacts(files: dict[str, bytes], el_config_path: str) -> dict[str, bytes]:
-    """Only what a pipeline consists of: the EL config and the dbt project folder."""
+def submitted_artifacts(
+    files: dict[str, bytes], el_config: str | Callable[[str], bool]
+) -> dict[str, bytes]:
+    """Only what a pipeline consists of: the EL config (one path, or a predicate such
+    as ``backend.is_config_artifact``) and the dbt project folder."""
+    is_el = el_config if callable(el_config) else (lambda n: n == el_config)
     project = find_dbt_project(list(files))
     return {
         name: data
         for name, data in files.items()
-        if name == el_config_path or (project is not None and name.startswith(project + "/"))
+        if is_el(name) or (project is not None and name.startswith(project + "/"))
     }
 
 
@@ -296,6 +307,7 @@ class ELTRollout:
         )
         self.last_grade: grader.GradeResult | None = None
         self.artifacts: dict[str, bytes] = {}
+        self.el_state_text: str | None = None
         self.freeze_metrics: dict[str, float] = {}
         # Set when an infrastructure failure survived its retry (module docstring).
         self.infra_error: str | None = None
@@ -432,7 +444,11 @@ class ELTRollout:
             max_bytes=self.config.max_artifact_bytes,
         )
         self._artifacts_ok = tar is not None
-        self.artifacts = submitted_artifacts(read_tar_members(tar), self.backend.config_path)
+        members = read_tar_members(tar)
+        self.artifacts = submitted_artifacts(members, self.backend.is_config_artifact)
+        # Terraform state: not part of the pipeline, but lists the rollout's Airbyte ids
+        # for cleanup.
+        self.el_state_text = members.get(self.backend.sync_input, b"").decode(errors="replace")
         # An oversized elt/ folder is the agent's doing, not a failure to retry.
         if tar is None and self.sandbox.last_export_error != "too_big":
             failures.append(f"artifacts: {self.sandbox.last_export_error}")
@@ -655,7 +671,12 @@ class ELTRollout:
         try:
             await self.sandbox.cleanup()
         finally:
-            await asyncio.to_thread(self.adapter.drop_namespace, self.namespace)
+            try:
+                await asyncio.to_thread(
+                    self.backend.cleanup_namespace, self.namespace, self.el_state_text or None
+                )
+            finally:
+                await asyncio.to_thread(self.adapter.drop_namespace, self.namespace)
 
     async def __aenter__(self) -> ELTRollout:
         return self

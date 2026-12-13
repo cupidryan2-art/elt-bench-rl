@@ -44,6 +44,23 @@ class ExtractLoadBackend(ABC):
     name: str = "abstract"
     # Where the agent must write its EL config, relative to the sandbox workdir.
     config_path: str = "elt/el_config.yaml"
+    # The file ``run_sync`` reads and passes to :meth:`sync` (Airbyte: the Terraform
+    # state the agent's ``terraform apply`` wrote). Default: the EL config itself.
+    sync_input_path: str | None = None
+
+    @property
+    def sync_input(self) -> str:
+        return self.sync_input_path or self.config_path
+
+    def is_config_artifact(self, name: str) -> bool:
+        """Whether a file under the workdir is part of the submitted EL configuration
+        (kept for the replay together with the dbt project)."""
+        return name == self.config_path
+
+    def cleanup_namespace(self, namespace: Namespace, tfstate_text: str | None = None) -> int:
+        """Remove EL-side resources of a rollout (e.g. Airbyte connections). Idempotent;
+        returns how many were removed. Local loader: nothing to do."""
+        return 0
 
     def __init__(self, adapter: DestinationAdapter):
         self.adapter = adapter

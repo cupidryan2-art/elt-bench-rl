@@ -11,6 +11,9 @@ dependencies = [
     "duckdb==2.0.1",
     "pyyaml>=6.0",
     "sqlglot>=26.0",
+    "psycopg[binary]>=3.2",
+    "snowflake-connector-python>=3.12",
+    "cryptography>=43",
 ]
 
 [dependency-groups]
@@ -39,8 +42,10 @@ markers = [
     "integration: needs Docker and the sandbox image (make sandbox-image)",
     "tinker: calls the Tinker service; needs TINKER_API_KEY (env or .env), skipped without it",
     "offline_rl: one RL step of the real cookbook loop against a fake Tinker; needs Docker, no key",
+    "airbyte: needs the local Airbyte (abctl) + official task sources (make official-setup)",
+    "snowflake: needs Snowflake credentials (config/snowflake.yaml + secrets/); skipped without",
 ]
-addopts = "-m 'not integration and not tinker and not offline_rl'"
+addopts = "-m 'not integration and not tinker and not offline_rl and not airbyte and not snowflake'"
 timeout = 600
 
 [tool.ruff]

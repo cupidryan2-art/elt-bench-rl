@@ -172,6 +172,13 @@ class DestinationAdapter(ABC):
         """
         raise NotImplementedError
 
+    # --- Airbyte destination (credentialed / official mode) -------------------
+    def airbyte_destination(self, namespace: Namespace) -> tuple[str, dict[str, Any]]:
+        """(Airbyte destination definition id, configuration) that loads into the
+        namespace's raw schema. Used by the Airbyte backend for host-built
+        destinations (tests, gold rollouts) and to check what the agent configured."""
+        raise NotImplementedError(f"{self.name} has no Airbyte destination")
+
     # --- write path used by EL backends --------------------------------------
     @abstractmethod
     def connect_for_load(self, namespace: Namespace) -> Any:

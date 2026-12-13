@@ -141,10 +141,11 @@ class ELTTools:
         Loads each configured source table into the raw schema of your warehouse.
         """
         self.stats.bump("run_sync")
-        path = f"{WORKDIR}/{self._backend.config_path}"
-        r = await self._sandbox.read_file(path, max_bytes=256 * 1024)
+        path = f"{WORKDIR}/{self._backend.sync_input}"
+        r = await self._sandbox.read_file(path, max_bytes=4 * 1024 * 1024)
         if r.exit_code != 0:
-            return self._result(f"sync failed: cannot read EL config {path}: {r.stderr.strip()}")
+            err = r.stderr.strip()
+            return self._result(f"sync failed: cannot read EL config {path}: {err}")
         try:
             report = await asyncio.to_thread(
                 self._backend.sync, self._task, self._namespace, r.stdout
