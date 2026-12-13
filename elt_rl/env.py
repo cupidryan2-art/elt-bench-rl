@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import json
 import logging
 import random
@@ -128,13 +129,18 @@ class ELTEnvConfig:
     sandbox_memory: str = DEFAULT_MEMORY
     sandbox_pids: int = 256
     # "none" (local mode). "allowlist" + egress_allowlist is the credentialed-mode
-    # hook (Phase 4): only the warehouse host, never huggingface.co.
+    # hook (Phase 4): only the warehouse host, never huggingface.co. With
+    # el_backend="airbyte" (official tasks) the policy is built per namespace
+    # instead: the adapter's egress hosts + the rollout's Airbyte guard
+    # (elt_rl.official.tasks.credentialed_policy).
     network_mode: str = "none"
     egress_allowlist: tuple[str, ...] = ()
     # Grading.
     replay: bool = True  # re-run the submitted pipeline in a fresh namespace (H2)
     hidden_replay: bool = True  # ... and on hidden perturbed data, if a gold exists (H3)
     replay_dbt_timeout: int = 300
+    # Replay EL step that runs in the sandbox (Airbyte: terraform init + apply).
+    replay_apply_timeout: int = 900
     max_artifact_bytes: int = 8 * 1024 * 1024
     grader_timeout_s: float = 900.0
     max_concurrent_replays: int = 4
@@ -155,6 +161,11 @@ class ELTEnvConfig:
 
     def network_policy(self) -> NetworkPolicy:
         return NetworkPolicy(mode=self.network_mode, allow_hosts=tuple(self.egress_allowlist))
+
+    @property
+    def credentialed(self) -> bool:
+        """Official-task mode: Airbyte EL, per-namespace egress policy (Phase 4B)."""
+        return self.el_backend == "airbyte"
 
     def weights(self) -> grader.RewardWeights:
         return grader.RewardWeights(el=self.w_el, model=self.w_model, col=self.w_col)
@@ -210,6 +221,59 @@ def make_backend(config: ELTEnvConfig, adapter: DestinationAdapter) -> ExtractLo
 def new_rollout_id(task_name: str) -> str:
     stem = "".join(ch if ch.isalnum() else "_" for ch in task_name.lower())[:40]
     return f"{stem}_{uuid.uuid4().hex[:10]}"
+
+
+OFFICIAL_TASK_PREFIX = "official:"
+
+
+def load_env_task(task_dir: str) -> TaskBundle:
+    """A toy / bundle folder, or ``official:<task>`` (an official ELT-Bench task with
+    its host-only data attached, see ``elt_rl.official.tasks``)."""
+    if task_dir.startswith(OFFICIAL_TASK_PREFIX):
+        from elt_rl.official.tasks import load_official_task_with_data
+
+        return load_official_task_with_data(task_dir[len(OFFICIAL_TASK_PREFIX) :])
+    return load_task(task_dir)
+
+
+def render_config(
+    config: ELTEnvConfig, task: TaskBundle, adapter: DestinationAdapter, namespace: Namespace
+) -> dict[str, Any]:
+    """The config.yaml a rollout (or replay) sees."""
+    if config.credentialed:
+        from elt_rl.official.tasks import render_airbyte_config
+
+        return render_airbyte_config(task, adapter, namespace)
+    return adapter.render_task_config(task.config, namespace)
+
+
+def sandbox_network_policy(
+    config: ELTEnvConfig, task: TaskBundle, adapter: DestinationAdapter, namespace: Namespace
+) -> NetworkPolicy:
+    """Network policy of one sandbox (episode or replay) of ``namespace``."""
+    if config.credentialed:
+        from elt_rl.official.tasks import credentialed_policy
+
+        return credentialed_policy(task, adapter, namespace)
+    policy = config.network_policy()
+    if policy.mode == "allowlist":
+        hosts = tuple(dict.fromkeys((*policy.allow_hosts, *adapter.egress_hosts())))
+        return dataclasses.replace(policy, allow_hosts=hosts)
+    return policy
+
+
+def start_files(
+    config: ELTEnvConfig, task: TaskBundle, adapter: DestinationAdapter, namespace: Namespace
+) -> dict[str, str | bytes]:
+    """What /workspace holds at the start: the task's agent-visible files with the
+    rendered config.yaml, our dbt profile and the adapter's files (Snowflake: key)."""
+    rendered = render_config(config, task, adapter, namespace)
+    files: dict[str, str | bytes] = dict(
+        task.agent_visible_files(config_text=yaml.safe_dump(rendered, sort_keys=False))
+    )
+    files[".dbt/profiles.yml"] = yaml.safe_dump(adapter.dbt_profile_for(namespace), sort_keys=False)
+    files.update(adapter.sandbox_files(namespace))
+    return files
 
 
 ARTIFACT_EXCLUDES = [
@@ -333,6 +397,7 @@ class ELTRollout:
         adapter: DestinationAdapter,
         namespace: Namespace,
         files: dict[str, str | bytes],
+        task: TaskBundle,
     ) -> LocalDockerSandbox:
         return await LocalDockerSandbox.create(
             rollout_id,
@@ -340,7 +405,7 @@ class ELTRollout:
             mounts=adapter.sandbox_mounts(namespace),
             files=files,
             limits=config.sandbox_limits(),
-            network=config.network_policy(),
+            network=sandbox_network_policy(config, task, adapter, namespace),
             state_dir=adapter.sandbox_state_dir(namespace),
             state_files=adapter.initial_sandbox_state(namespace),
         )
@@ -359,16 +424,9 @@ class ELTRollout:
         rollout_id = rollout_id or new_rollout_id(task.name)
         namespace = await asyncio.to_thread(adapter.create_namespace, rollout_id)
         try:
-            rendered = adapter.render_task_config(task.config, namespace)
-            files: dict[str, str | bytes] = dict(
-                task.agent_visible_files(config_text=yaml.safe_dump(rendered, sort_keys=False))
-            )
-            files[".dbt/profiles.yml"] = yaml.safe_dump(
-                adapter.dbt_profile_for(namespace), sort_keys=False
-            )
-            files.update(adapter.sandbox_files(namespace))
+            files = start_files(config, task, adapter, namespace)
             files.setdefault("elt/.keep", "")
-            sandbox = await cls._start_sandbox(rollout_id, config, adapter, namespace, files)
+            sandbox = await cls._start_sandbox(rollout_id, config, adapter, namespace, files, task)
         except BaseException:
             await asyncio.to_thread(adapter.drop_namespace, namespace)
             raise
@@ -482,39 +540,72 @@ class ELTRollout:
         suffix: str,
     ) -> tuple[grader.GradeResult, dict[str, float]]:
         """Re-run only the submitted artifacts in a fresh namespace + sandbox:
-        EL with the submitted config (host), then ``dbt run``; grade that state,
-        crediting only models the dbt run built."""
+        EL with the submitted config, then ``dbt run``; grade that state, crediting
+        only models the dbt run built.
+
+        Local loader: the host syncs the submitted ``el_config.yaml``. Airbyte
+        (credentialed mode, Phase 4B): the submitted Terraform, moved to the
+        replay's name prefix and database (:meth:`ExtractLoadBackend.replay_files`),
+        is applied in the replay sandbox (its own egress policy and AirbyteGuard),
+        the host syncs the connections in the resulting state, and the replay's
+        Airbyte resources are deleted afterwards."""
         cfg = self.config
-        el_path = self.backend.config_path
+        backend = self.backend
         project = find_dbt_project(list(self.artifacts))
-        info: dict[str, float] = {"has_el_config": float(el_path in self.artifacts)}
+        info: dict[str, float] = {"has_el_config": float(backend.has_el_config(self.artifacts))}
         info["has_dbt_project"] = float(project is not None)
+        t = time.monotonic()
         ns = await asyncio.to_thread(self.adapter.create_namespace, f"{self.rollout_id}_{suffix}")
+        info["time_namespace_s"] = time.monotonic() - t
         sandbox: LocalDockerSandbox | None = None
+        sync_text: str | None = None
         try:
-            files: dict[str, str | bytes] = dict(self.artifacts)
+            files: dict[str, str | bytes] = {}
+            if backend.replay_needs_task_files:
+                files.update(start_files(cfg, task, self.adapter, ns))
+            files.update(backend.replay_files(self.artifacts, self.namespace, ns))
             files[".dbt/profiles.yml"] = yaml.safe_dump(
                 self.adapter.dbt_profile_for(ns), sort_keys=False
             )
             files.update(self.adapter.sandbox_files(ns))
-            sandbox = await self._start_sandbox(ns.rollout_id, cfg, self.adapter, ns, files)
+            t = time.monotonic()
+            sandbox = await self._start_sandbox(ns.rollout_id, cfg, self.adapter, ns, files, task)
+            info["time_sandbox_s"] = time.monotonic() - t
             info["el_ok"] = 0.0
-            if el_path in self.artifacts:
+            if info["has_el_config"]:
                 try:
-                    text = self.artifacts[el_path].decode(errors="replace")
-                    await asyncio.to_thread(self.backend.sync, task, ns, text)
+                    if backend.replay_apply_command:
+                        t = time.monotonic()
+                        res = await sandbox.run_command(
+                            backend.replay_apply_command, timeout=cfg.replay_apply_timeout
+                        )
+                        info["el_apply_ok"] = float(res.exit_code == 0)
+                        info["time_el_apply_s"] = time.monotonic() - t
+                        if res.exit_code != 0:
+                            raise RuntimeError(f"apply failed: {(res.stdout + res.stderr)[-500:]}")
+                        state = read_tar_members(
+                            await sandbox.export_tar([backend.sync_input], cwd=WORKDIR)
+                        )
+                        sync_text = state.get(backend.sync_input, b"").decode(errors="replace")
+                    else:
+                        sync_text = self.artifacts[backend.config_path].decode(errors="replace")
+                    t = time.monotonic()
+                    await asyncio.to_thread(backend.sync, task, ns, sync_text)
+                    info["time_el_sync_s"] = time.monotonic() - t
                     info["el_ok"] = 1.0
                 except Exception as e:  # the submitted config fails on fresh data
                     logger.info("%s replay %s: EL failed: %s", self.rollout_id, suffix, e)
             run_results = manifest = None
             info["dbt_ok"] = 0.0
             if project is not None:
+                t = time.monotonic()
                 res = await sandbox.run_command(
                     # Our profile, not a profiles.yml the agent may have put in the project.
                     f"cd {project} && dbt run --profiles-dir {WORKDIR}/.dbt",
                     timeout=cfg.replay_dbt_timeout,
                 )
                 info["dbt_ok"] = float(res.exit_code == 0)
+                info["time_dbt_s"] = time.monotonic() - t
                 await sandbox.suspend()
                 target = read_tar_members(
                     await sandbox.export_tar(
@@ -533,6 +624,7 @@ class ELTRollout:
                 raise InfraError(f"replay {suffix}: {sandbox.infra_failures[-1]}")
             await sandbox.stop()
             built = dbt_built_models(run_results, manifest, ns.models_schema)
+            t = time.monotonic()
             result = await asyncio.to_thread(
                 grader.grade,
                 self.adapter,
@@ -540,14 +632,20 @@ class ELTRollout:
                 task,
                 gt,
                 cfg.weights(),
-                el_expected=self.backend.expected_fingerprints(task),
+                el_expected=backend.expected_fingerprints(task),
                 produced_models=built,
             )
+            info["time_grade_s"] = time.monotonic() - t
             return result, info
         finally:
-            if sandbox is not None:
-                await sandbox.cleanup()
-            await asyncio.to_thread(self.adapter.drop_namespace, ns)
+            t = time.monotonic()
+            try:
+                if sandbox is not None:
+                    await sandbox.cleanup()
+                await asyncio.to_thread(backend.cleanup_namespace, ns, sync_text)
+            finally:
+                await asyncio.to_thread(self.adapter.drop_namespace, ns)
+            info["time_cleanup_s"] = time.monotonic() - t
 
     async def final_grade(self, stop_reason: str | None = None) -> tuple[float, dict[str, float]]:
         """The rollout's final reward and metrics (see module docstring)."""
@@ -803,7 +901,7 @@ class ELTEnvGroupBuilder(EnvGroupBuilder):
 
     async def make_envs(self) -> Sequence[Env]:
         await self.cleanup()  # a retried group must not keep stale rollouts
-        task = load_task(self.task_dir)
+        task = load_env_task(self.task_dir)
         renderer = self.make_renderer()
         adapter = make_adapter(self.config)
         self._rollouts = await start_rollouts(task, self.group_size, self.config, adapter)
@@ -884,7 +982,7 @@ class ELTEnvGroupBuilder(EnvGroupBuilder):
 
     def _write_transcripts(self, group: TrajectoryGroup, reasons: list[str | None]) -> None:
         assert self.config.transcript_dir
-        task = Path(self.task_dir).name
+        task = self.task_name
         totals = group.get_total_rewards()
         records = []
         for i, t in enumerate(group.trajectories_G):
@@ -917,7 +1015,13 @@ class ELTEnvGroupBuilder(EnvGroupBuilder):
                 logger.warning("rollout cleanup failed: %s", r)
 
     def logging_tags(self) -> list[str]:
-        return ["elt", Path(self.task_dir).name]
+        return ["elt", self.task_name]
+
+    @property
+    def task_name(self) -> str:
+        if self.task_dir.startswith(OFFICIAL_TASK_PREFIX):
+            return self.task_dir[len(OFFICIAL_TASK_PREFIX) :]
+        return Path(self.task_dir).name
 
 
 class ELTDataset(RLDataset):

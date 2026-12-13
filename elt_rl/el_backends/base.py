@@ -52,10 +52,28 @@ class ExtractLoadBackend(ABC):
     def sync_input(self) -> str:
         return self.sync_input_path or self.config_path
 
+    # Replay (Phase 4B). A shell command run in the replay sandbox (cwd /workspace)
+    # that turns the submitted EL configuration into the sync input (Airbyte:
+    # ``terraform init`` + ``apply``, which creates the replay's own Airbyte
+    # resources); None: the submitted config is the sync input itself.
+    replay_apply_command: str | None = None
+    # Replays need the task's agent-visible files (config.yaml rendered for the
+    # replay namespace), e.g. Terraform that reads config.yaml.
+    replay_needs_task_files: bool = False
+
     def is_config_artifact(self, name: str) -> bool:
         """Whether a file under the workdir is part of the submitted EL configuration
         (kept for the replay together with the dbt project)."""
         return name == self.config_path
+
+    def has_el_config(self, artifacts: dict[str, bytes]) -> bool:
+        return any(self.is_config_artifact(n) for n in artifacts)
+
+    def replay_files(
+        self, artifacts: dict[str, bytes], old: Namespace, new: Namespace
+    ) -> dict[str, bytes]:
+        """The submitted artifacts as the replay sandbox gets them (default: as is)."""
+        return dict(artifacts)
 
     def cleanup_namespace(self, namespace: Namespace, tfstate_text: str | None = None) -> int:
         """Remove EL-side resources of a rollout (e.g. Airbyte connections). Idempotent;

@@ -35,6 +35,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import re
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -51,10 +52,58 @@ logger = logging.getLogger(__name__)
 
 TFSTATE_PATH = "elt/terraform.tfstate"
 NAME_PREFIX_ROOT = "rl_"
+# Replay: apply the submitted Terraform in the replay sandbox (offline provider mirror),
+# creating the replay's own Airbyte resources; logs only on failure.
+REPLAY_APPLY_COMMAND = (
+    "cd elt && { terraform init -input=false -no-color > /tmp/tf_init.log 2>&1 "
+    "|| { tail -n 20 /tmp/tf_init.log; exit 3; }; } && "
+    "{ terraform apply -auto-approve -input=false -no-color > /tmp/tf_apply.log 2>&1 "
+    "|| { tail -n 40 /tmp/tf_apply.log; exit 4; }; }"
+)
 
 
 def name_prefix(namespace: Namespace) -> str:
     return f"{NAME_PREFIX_ROOT}{namespace.rollout_id}_"
+
+
+def namespace_substitutions(old: Namespace, new: Namespace) -> list[tuple[str, str]]:
+    """(old, new) identifier pairs that move a submission from one rollout's
+    namespace to another's: the Airbyte name prefix and every namespace field
+    (database, schemas, string details) that contains the rollout id. Fields
+    without the rollout id (the task schema ``TRAINS``, the account) stay."""
+    pairs = [(name_prefix(old), name_prefix(new))]
+    rid = old.rollout_id.lower()
+    fields = [old.database, old.raw_schema, old.models_schema]
+    new_fields = [new.database, new.raw_schema, new.models_schema]
+    for key, value in old.details.items():
+        if isinstance(value, str) and isinstance(new.details.get(key), str):
+            fields.append(value)
+            new_fields.append(new.details[key])
+    for a, b in zip(fields, new_fields, strict=True):
+        if a and a != b and rid in a.lower() and (a, b) not in pairs:
+            pairs.append((a, b))
+    # Longest first, so a field that contains another is replaced as a whole.
+    return sorted(pairs, key=lambda p: -len(p[0]))
+
+
+def rewrite_for_namespace(text: str, pairs: list[tuple[str, str]]) -> str:
+    """Replace whole identifiers (not followed / preceded by ``[A-Za-z0-9_]``,
+    except the prefix, which is followed by the resource name), keeping the
+    spelling's case (upper / lower / as given)."""
+    for old, new in pairs:
+        tail = "" if old.endswith("_") else r"(?![A-Za-z0-9_])"
+        pattern = re.compile(r"(?<![A-Za-z0-9_])" + re.escape(old) + tail, re.IGNORECASE)
+
+        def sub(m: re.Match, new: str = new) -> str:
+            got = m.group(0)
+            if got.isupper():
+                return new.upper()
+            if got.islower():
+                return new.lower()
+            return new
+
+        text = pattern.sub(sub, text)
+    return text
 
 
 def connections_in_tfstate(text: str) -> list[dict[str, Any]]:
@@ -110,6 +159,8 @@ class AirbyteBackend(ExtractLoadBackend):
     # What the agent writes (Terraform); the sync input is the state it produces.
     config_path = "elt/main.tf"
     sync_input_path = TFSTATE_PATH
+    replay_apply_command = REPLAY_APPLY_COMMAND
+    replay_needs_task_files = True
 
     def __init__(
         self,
@@ -135,6 +186,23 @@ class AirbyteBackend(ExtractLoadBackend):
             return False
         base = name[len("elt/") :]
         return base.endswith((".tf", ".tfvars")) or base == ".terraform.lock.hcl"
+
+    def replay_files(
+        self, artifacts: dict[str, bytes], old: Namespace, new: Namespace
+    ) -> dict[str, bytes]:
+        """Terraform files moved to the replay's namespace: the rollout's name prefix
+        and database become the replay's (so the guard accepts them and the data
+        lands in the fresh namespace). The dbt project is unchanged: its profile is
+        ours and points at the replay namespace."""
+        pairs = namespace_substitutions(old, new)
+        out = {}
+        for name, data in artifacts.items():
+            if self.is_config_artifact(name) and name.endswith((".tf", ".tfvars")):
+                text = data.decode(errors="replace")
+                out[name] = rewrite_for_namespace(text, pairs).encode()
+            else:
+                out[name] = data
+        return out
 
     # --- sync ------------------------------------------------------------------------
     def owned(self, namespace: Namespace, name: str | None) -> bool:
